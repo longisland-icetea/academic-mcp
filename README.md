@@ -26,7 +26,7 @@ Everything that needs Python lives here. A client only sends tool calls.
 | `telemetry` | Read a session's tool-call log. |
 | `fetch_paper_text` | DOI → full text (Markdown), cached under `<data_dir>/texts/`. Also fetches the supplementary material unless `include_supp=false`. |
 | `fetch_paper_pdf` | DOI → PDF path only (no conversion of the article; the supplement is still fetched). |
-| `fetch_paper_supplements` | DOI → supplementary material (SI / supporting information / appendix / ancillary files) downloaded, cached under `<data_dir>/supp/` and converted. Idempotent; retries a conversion that failed without re-downloading. |
+| `fetch_paper_supplements` | DOI → supplementary material (SI / supporting information / appendix / ancillary files) downloaded, cached under `<data_dir>/supp/` and converted. Idempotent; retries a conversion that failed without re-downloading; `force` re-runs discovery. A paper already in the library needs no re-authorisation. Exposed to the agent as `academic_fetch_supplements`. |
 | `convert_document` | Any document (local path **or URL**) → Markdown: PDF, Word, PPT, Excel, images, HTML. Returns path + outline + page→line map. |
 | `validate_doi` | May this DOI be downloaded in this session? (no network) |
 | `contract` | Machine-readable tool contract: every tool with its required/optional arguments. Clients validate against it instead of assuming names. |
@@ -258,10 +258,31 @@ conversion failure costs only the conversion.
 
 The step is **best-effort and separate**: `get_paper` reports it as `supp` next
 to the article, and a paywalled or missing SI never turns a downloaded paper
-into a failed one. `status: none` means the page was read and lists none — an
-answer, not a failure. `status: unreachable` means we never got the page (a
-Cloudflare stub, a consent wall), which is deliberately **not** cached: the
-next read tries again.
+into a failed one.
+
+Three statuses, and the difference between them is the whole point:
+
+* `ok` — files are on disk (and converted, when convertible);
+* `none` — the article page was **read** and lists no supplement. This is an
+  answer, and it is cached. It always carries a note naming what the page did
+  offer but what was deliberately skipped: Nature frequently lists thirteen
+  ``Source Data`` spreadsheets and a ``Peer Review File`` and no Supplementary
+  Information at all, and "none" without that sentence is indistinguishable
+  from "we never opened the page". `Source Data` and `Peer Review File` are
+  never taken as the appendix;
+* `unresolved` — the page could not be read (a Cloudflare stub, a consent wall,
+  a 200 that is not the article). It is stored with a **two-hour retry window**
+  and never as a verdict, so a bad afternoon cannot freeze "this paper has no
+  appendix" into the library. `force` ignores the window.
+
+A 200 response is not evidence: science.org's consent stub is 6.9 KB with the
+correct ``<title>`` and an empty body, and it used to satisfy "we read the page"
+while the browser fallback was skipped. A page is only believed when it is
+large *and* not a challenge, and the browser is used whenever that test fails.
+Some publishers put the files one hop behind a "Supplementary data" page
+(IOP's ``/article/<doi>/data``); that page is followed once. When no page can be
+read at all, the publisher's known URL template is tried before giving up
+(Science: ``/doi/suppl/<doi>/suppl_file/<suffix>_sm.pdf``).
 
 ## Resolver order
 

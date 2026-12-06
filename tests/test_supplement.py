@@ -137,10 +137,51 @@ def test_a_genuine_supplementary_slide_deck_is_still_allowed():
 
 
 def test_peer_review_and_source_data_are_skipped():
+    """Neither is the appendix: one is a referee transcript, the other data."""
     links = supp.links_from_html(NATURE_PAGE, "https://www.nature.com/articles/s41467-020-20667-2")
     names = " ".join(link.label.lower() for link in links)
     assert "peer review" not in names
     assert "source data" not in names
+
+
+def test_a_source_data_only_paper_says_what_it_skipped():
+    """10.1038/s41586-023-06289-w: 13 MOESM*.xlsx, no Supplementary Information.
+
+    The verdict is still "none" — but it must name what the page offered, so a
+    reader can tell "no appendix" from "we never opened the page".
+    """
+    page = "".join(
+        f'<div class="c-article-supplementary__item" data-test="supp-item" id="MOESM{i}">'
+        f'<h3><a href="https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-023-06289-w/'
+        f'MediaObjects/41586_2023_6289_MOESM{i}_ESM.xlsx">Source Data Fig. {i} (download XLSX)</a>'
+        f"</h3></div>"
+        for i in range(1, 6)
+    )
+    assert supp.links_from_html(page, "https://www.nature.com/articles/s41586-023-06289-w") == []
+    assert supp.skipped_summary(page, "https://www.nature.com/articles/s41586-023-06289-w") == {
+        "Source Data": 5
+    }
+
+
+def test_a_supplementary_data_page_is_followed_one_hop():
+    """IOP links a PAGE ("/article/<doi>/data"), not a file."""
+    article = """
+    <html><body>
+      <a id="supplDataLink" href="/article/10.1088/2053-1583/acef3a/data">Supplementary data</a>
+      <a href="/article/10.1088/2053-1583/acef3a">Abstract</a>
+    </body></html>"""
+    hubs = supp.hub_links(article, "https://iopscience.iop.org/article/10.1088/2053-1583/acef3a")
+    assert hubs == ["https://iopscience.iop.org/article/10.1088/2053-1583/acef3a/data"]
+
+    data_page = """
+    <html><body>
+      <a href="/article/10.1088/2053-1583/acef3a/data/Supplementary_data.pdf">
+        Supplementary data (PDF)</a>
+    </body></html>"""
+    links = supp.links_from_html(
+        data_page, "https://iopscience.iop.org/article/10.1088/2053-1583/acef3a/data"
+    )
+    assert [link.url.rsplit("/", 1)[-1] for link in links] == ["Supplementary_data.pdf"]
 
 
 def test_wiley_download_supplement_is_found():
@@ -178,6 +219,98 @@ def test_deduplication_keeps_the_strongest_evidence():
     </div>"""
     links = supp.links_from_html(page, "https://example.org/a")
     assert len(links) == 1
+
+
+def test_aps_journal_comes_from_the_article_url_not_from_a_redirect_stub():
+    """doi.org lands on `link.aps.org/doi/<doi>` now; "doi" is not a journal."""
+    from academic_mcp.resolvers import camoufox as camo
+
+    assert camo.aps_journal_from_url(
+        "https://journals.aps.org/prb/abstract/10.1103/PhysRevB.107.184305"
+    ) == "prb"
+    assert camo.aps_journal_from_url(
+        "https://link.aps.org/doi/10.1103/PhysRevB.107.184305"
+    ) == ""
+    # ...and the DOI suffix is the fallback that still names the journal.
+    assert camo.aps_journal_from_url("https://link.aps.org/doi/10.1103/PhysRevLett.116.061102") == ""
+    assert camo.aps_journal("10.1103/PhysRevLett.116.061102") == "prl"
+    assert camo._aps_section_url(
+        "https://journals.aps.org/prb/abstract/10.1103/PhysRevB.107.184305",
+        "10.1103/PhysRevB.107.184305",
+    ) == "https://journals.aps.org/prb/supplemental/10.1103/PhysRevB.107.184305"
+
+
+# ── the discovery state machine ───────────────────────────────────────────
+
+
+async def test_a_consent_shell_is_not_an_answer(monkeypatch):
+    """A 200 that is not the article must not become "this paper has no SI".
+
+    Measured 2026-12-06: science.org's consent stub is 6.9 KB with the right
+    <title> and an empty body. It satisfied "we read the page", produced no
+    links, and the paper was filed as having no supplement.
+    """
+
+    async def fake_html(url, *, fresh=False):
+        return "<html><head><title>Just a moment...</title></head><body></body></html>", ""
+
+    async def no_browser(url):
+        return None, "browser disabled"
+
+    monkeypatch.setattr(supp, "_get_html", fake_html)
+    monkeypatch.setattr(supp, "_browser_html", no_browser)
+    monkeypatch.setattr(supp, "_article_urls", lambda doi: ["https://example.org/a"])
+
+    found = await supp.discover("10.1/x")
+    assert found.page_read is False
+    assert found.confident is False
+    assert found.notes and "not the article page" in found.notes[0]
+
+
+async def test_a_good_page_with_no_links_is_an_answer(monkeypatch):
+    async def fake_html(url, *, fresh=False):
+        return "<html><body>" + ("<p>article body</p>" * 3000) + "</body></html>", ""
+
+    monkeypatch.setattr(supp, "_get_html", fake_html)
+    monkeypatch.setattr(supp, "_article_urls", lambda doi: ["https://example.org/a"])
+
+    found = await supp.discover("10.1/x")
+    assert found.page_read is True
+    assert found.confident is True
+    assert found.links == []
+
+
+async def test_unreadable_page_is_stored_as_unresolved_not_none(tmp_path, monkeypatch):
+    monkeypatch.setattr(supp.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(supp.settings, "supp_enabled", True)
+
+    async def fake_discover(doi, *, force=False):
+        d = supp.Discovery()
+        d.notes.append("https://example.org/a: not the article page (6920 bytes)")
+        return d
+
+    monkeypatch.setattr(supp, "discover", fake_discover)
+    result = await supp.ensure(doi="10.1/x", key="10.1_x")
+    assert result.status == "unresolved"
+    assert result.notes
+    # ...and it is remembered with a retry window, not re-fetched on every read.
+    cached = supp._load("10.1_x")
+    assert cached is not None and cached.status == "unresolved"
+
+
+async def test_a_read_page_with_no_links_is_stored_as_none(tmp_path, monkeypatch):
+    monkeypatch.setattr(supp.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(supp.settings, "supp_enabled", True)
+
+    async def fake_discover(doi, *, force=False):
+        d = supp.Discovery(page_read=True, confident=True)
+        return d
+
+    monkeypatch.setattr(supp, "discover", fake_discover)
+    result = await supp.ensure(doi="10.1/x", key="10.1_x")
+    assert result.status == "none"
+    assert result.notes, "a 'none' verdict must say why"
+    assert supp._load("10.1_x").status == "none"
 
 
 # ── Elsevier's Article Retrieval XML ──────────────────────────────────────
@@ -295,6 +428,12 @@ def test_a_challenge_page_is_not_accepted_as_the_file_it_claims():
     assert supp._claimed_type_ok(b"( + q * x)", "https://x/anc/data") is True
     assert supp._claimed_type_ok(b"<!DOCTYPE html><html></html>", "https://x/anc/data") is False
     assert supp._claimed_type_ok(b"PK\x03\x04", "https://x/data.zip") is True
+
+
+def test_an_extension_less_video_is_named_by_its_magic():
+    """A "Supplementary Video" with no extension used to land as `.bin`."""
+    mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 400
+    assert supp._suffix_for("https://static-content.springer.com/esm/x/MediaObjects/vid", "", mp4) == ".mp4"
 
 
 def test_suffix_comes_from_the_bytes_when_the_url_has_none():

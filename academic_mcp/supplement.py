@@ -61,7 +61,16 @@ _SUPP_TEXT = re.compile(
 # URL shapes that only ever carry a supplement, whatever the anchor text says.
 _HREF_CUE = re.compile(
     r"(?i)(supplement|supp-info|suppl_file|/suppl/|esm/|moesm|mmc\d|"
-    r"/anc/|downloadsupplement|supporting[-_]?information|/bin/)"
+    r"/anc/|downloadsupplement|supporting[-_]?information|/bin/|"
+    r"article-supplement|supplementary-data)"
+)
+# A path that only ever serves a supplement, whatever its shape. ACS is the
+# reason this exists: its SI URL is `/ancac3/article-supplement/<id>/pdf/
+# <name>_si_001/` — no extension, and a `/pdf/` segment that the article-PDF
+# rule read as "this is the paper itself". Both readings were wrong.
+_SUPP_PATH = re.compile(
+    r"(?i)(article-supplement|supplementary-data|/suppl_file/|/supplemental/|"
+    r"esm/|moesm|downloadsupplement|/anc/)"
 )
 # Containers (section/div ids and classes) that qualify every link inside them.
 _CONTAINER = re.compile(
@@ -70,6 +79,13 @@ _CONTAINER = re.compile(
 # Assets that are part of the *record* but not of the paper's scientific
 # appendix.  A Nature "Peer Review File" is a 40-page referee transcript: it
 # would cost a MinerU conversion and add nothing to a derivation.
+#
+# "Source data" (the ``MOESM*.xlsx`` behind each figure) stays blocked on
+# purpose: it is the numbers behind a plot, not the paper's appendix. Audited
+# 2026-12-07 against nature.com itself — the 17 Nature papers that failed that
+# batch carry Source Data and/or a Peer Review File and **no Supplementary
+# Information PDF at all**, so "none" is their correct answer. What was wrong
+# was saying so with an empty `notes`; see `skipped_summary()`.
 _BLOCKED = re.compile(
     r"(?i)(peer[-_ ]?review|reporting[-_ ]?summary|decision[-_ ]?letter|"
     r"author[-_ ]?response|transparent[-_ ]?peer|editor'?s?[-_ ]?summary|"
@@ -133,7 +149,8 @@ _REFUSED = ("denied", "403", "401", "429", "challenge")
 # Links found by a browser session belong to publishers that refuse plain
 # clients, so their FILES refuse us too: those get one browser fetch instead of
 # a second httpx attempt that is certain to 403.
-_BROWSER_SOURCES = {"landing-page-browser", "browser-direct", "aps-supplemental"}
+_BROWSER_SOURCES = {"landing-page-browser", "browser-direct", "aps-supplemental",
+                    "template"}
 
 
 @dataclass
@@ -210,6 +227,15 @@ class SuppResult:
     notes: list[str] = field(default_factory=list)
     seconds: float = 0.0
     cached: bool = False
+    fetched_at: str = ""
+
+    def age(self) -> float:
+        """Seconds since this verdict was written (inf when unknown)."""
+        try:
+            then = time.mktime(time.strptime(self.fetched_at, "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, AttributeError):
+            return float("inf")
+        return max(0.0, time.time() - then)
 
     @property
     def downloaded(self) -> int:
@@ -354,6 +380,8 @@ def _url_suffix(url: str) -> str:
 
 def _is_main_pdf(url: str, page_url: str) -> bool:
     path = urlparse(url).path
+    if _SUPP_PATH.search(path):
+        return False  # a supplement endpoint is never the article, `/pdf/` or not
     if _MAIN_PDF_PATH.search(path):
         return True
     page_path = urlparse(page_url).path.rstrip("/")
@@ -369,15 +397,28 @@ def _labels(url: str, text: str) -> tuple[str, str]:
     label = re.sub(r"(?i)^(download|view|open)\b[\s:]*", "", label).strip(" .-–—:;,|")
     stem = unquote(Path(urlparse(url).path).stem)
     stem = re.sub(r"[_+]+", " ", stem).strip()
+    # ACS labels its SI link with the first thing inside the file ("Figure S1"),
+    # which reads as if the file were one figure; Science labels it "Download".
+    # Both are named for what the file is instead.
+    raw_stem = Path(urlparse(url).path).stem
+    numbered = re.search(r"(?i)_si_(\d+)$", raw_stem)
+    if numbered:
+        label = f"Supporting Information {int(numbered.group(1))}"
+    elif re.search(r"(?i)_sm$", raw_stem) and not label:
+        label = "Supplementary Materials"
+    elif re.match(r"(?i)^(fig(ure)?|table|scheme|movie|video)s?\s*s?\d", label):
+        label = "Supporting Information" if not stem else stem
     return (label or stem), (label or stem)
 
 
 def _score_link(url: str, text: str, in_container: bool) -> tuple[int, bool]:
     """How strongly this anchor looks like the paper's supplementary material."""
     suffix = _url_suffix(url)
-    if suffix not in _STORABLE:
-        # No extension at all is handled by the arXiv extractor, which knows
-        # its own URL shape; a generic anchor without one is a page, not a file.
+    strong_path = bool(_SUPP_PATH.search(urlparse(url).path))
+    if suffix not in _STORABLE and not strong_path:
+        # A generic anchor without an extension is a page, not a file. The
+        # exception is a path that only ever serves supplements (ACS), where
+        # the bytes will name themselves at download time.
         return 0, False
     if _BLOCKED.search(f"{text} {url}"):
         return 0, False
@@ -385,12 +426,13 @@ def _score_link(url: str, text: str, in_container: bool) -> tuple[int, bool]:
     base = (
         3 if suffix in _DOC_EXTS
         else 2 if suffix in _SHEET_EXTS or suffix in _ARCHIVE_EXTS or suffix in _TEXT_EXTS
+        else 2 if strong_path
         else 1
     )
     text_cue = bool(_SUPP_TEXT.search(text or ""))
     href_cue = bool(_HREF_CUE.search(url))
     score = base + (3 if text_cue else 0) + (2 if href_cue else 0) + (1 if in_container else 0)
-    return score, (text_cue or href_cue or in_container)
+    return score, (text_cue or href_cue or in_container or strong_path)
 
 
 def _dedupe(links: list[SuppLink]) -> list[SuppLink]:
@@ -474,13 +516,23 @@ def _looks_like_challenge(html: str) -> bool:
     )
 
 
-async def _get_html(url: str) -> tuple[str | None, str]:
-    """Plain-GET an HTML page. Returns (html, error)."""
+async def _get_html(url: str, *, fresh: bool = False) -> tuple[str | None, str]:
+    """Plain-GET an HTML page. Returns (html, error).
+
+    ``fresh`` (used by ``force``) asks every cache in the path to revalidate.
+    Without it a re-run can be answered from an intermediary's copy of the page
+    that produced the bad verdict in the first place — which is why deleting an
+    index and calling again used to reproduce the same empty result.
+    """
     headers = {
         "User-Agent": httpclient.BROWSER_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache, no-store, max-age=0" if fresh else "no-cache",
+        "Pragma": "no-cache",
     }
+    if fresh:
+        headers["Cache-Control"] = "no-cache, no-store, max-age=0"
     result = await httpclient.fetch(
         url, headers=headers, attempts=1, timeout=min(settings.http_timeout, 30.0)
     )
@@ -708,6 +760,87 @@ async def _aps_links(doi: str) -> list[SuppLink] | None:
     ]
 
 
+_HUB_LIMIT = 2
+
+
+def template_links(doi: str) -> list[SuppLink]:
+    """The publisher's known SI URL, for pages that never render for us.
+
+    Science's supplement path is derivable: `/doi/suppl/<doi>/suppl_file/
+    <doi-suffix>_sm.pdf` (verified against the section science.org renders when
+    it does render: `science.adh1506_sm.pdf`). Its article page is 403 to a
+    plain client and a consent stub in the browser, so this is the only lever
+    left — and the browser fetch behind it can tell a 404 from a challenge.
+    """
+    if doi.startswith("10.1126/"):
+        slug = doi.split("/", 1)[-1]
+        return [
+            SuppLink(
+                url=f"https://www.science.org/doi/suppl/{doi}/suppl_file/{slug}_sm.pdf",
+                label="Supplementary Materials",
+                source="template",
+                score=8,
+            )
+        ]
+    return []
+
+
+def skipped_summary(html: str, base_url: str) -> dict[str, int]:
+    """Supplement-looking files that were deliberately NOT taken, by label.
+
+    A ``status: none`` with an empty ``notes`` is the worst possible answer: the
+    reader cannot tell "this paper has no appendix" from "we never opened the
+    page". On Nature the distinction is concrete — a paper may list thirteen
+    ``Source Data`` spreadsheets and a ``Peer Review File`` and no
+    Supplementary Information at all, and saying so costs one line.
+    """
+    counts: dict[str, int] = {}
+    for href, text, _container in _collect_links(html):
+        url = _normalise_url(href, base_url)
+        if not url or _url_suffix(url) not in _STORABLE:
+            continue
+        label = _labels(url, text)[0]
+        blob = f"{label} {url}"
+        if not _BLOCKED.search(blob):
+            continue
+        if not _SUPP_TEXT.search(label) and not _BLOCKED.search(label):
+            continue
+        # Classify by the reason, not by the verbose label.
+        key = "Peer Review File" if re.search(r"(?i)peer[-_ ]?review", blob) else \
+              "Source Data" if re.search(r"(?i)source[-_ ]?data", blob) else \
+              "figure slide" if re.search(r"(?i)powerpoint|slides?\s+for\s+fig", blob) else \
+              "video" if re.search(r"(?i)video|movie", blob) else "other"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def hub_links(html: str, base_url: str) -> list[str]:
+    """Links to a *page* that lists the supplement, rather than to a file.
+
+    IOP is the measured case: the article page carries
+    ``<a id="supplDataLink" href="/article/10.1088/…/data">Supplementary
+    data</a>`` — a page, not a PDF, so the file-oriented scorer rejects it and
+    the paper looked like it had no supplement at all. One same-host hop is
+    enough to reach the file list; more than one is a crawl.
+    """
+    out: list[str] = []
+    host = urlparse(base_url).netloc
+    for href, text, _container in _collect_links(html):
+        url = _normalise_url(href, base_url)
+        if not url or _is_main_pdf(url, base_url):
+            continue
+        if _url_suffix(url) in _STORABLE or _SUPP_PATH.search(urlparse(url).path):
+            continue  # a file: the ordinary scorer already had its chance
+        if urlparse(url).netloc != host:
+            continue
+        if _BLOCKED.search(f"{text} {url}"):
+            continue
+        if not _SUPP_TEXT.search(text or ""):
+            continue
+        out.append(url)
+    return list(dict.fromkeys(out))[:_HUB_LIMIT]
+
+
 def _article_urls(doi: str) -> list[str]:
     """Where the paper's own page lives, best guess first, then doi.org."""
     urls: list[str] = []
@@ -741,7 +874,7 @@ class Discovery:
     confident: bool = False
 
 
-async def discover(doi: str) -> Discovery:
+async def discover(doi: str, *, force: bool = False) -> Discovery:
     """Every supplementary link we can find for a DOI, from every route."""
     found = Discovery()
     seen: set[str] = set()
@@ -808,26 +941,71 @@ async def discover(doi: str) -> Discovery:
                     "APS answered: this paper has no supplemental material"
                 )
 
-    # 3. The publisher's article page.
-    refused = False
+    # 3. The publisher's article page — which is not the same thing as "any
+    #    200 response". A Cloudflare/consent shell also answers 200 and carries
+    #    the right <title>; before this check it satisfied "we read the page",
+    #    produced no links, and the paper was filed as having no supplement.
     urls = _article_urls(doi)
     for url in ([] if answered else urls):
-        html, err = await _get_html(url)
-        if html:
-            found.page_read = True
-            found.confident = len(html) > 20000
-            found.article_url = found.article_url or url
-            absorb(links_from_html(html, url), "landing-page", url)
-            break
-        found.notes.append(f"{url[:80]}: {err}")
-        if any(cue in err.lower() for cue in _REFUSED):
-            refused = True
+        html, err = await _get_html(url, fresh=force)
+        if not html:
+            found.notes.append(f"{url[:80]}: {err}")
+            continue
 
-    # 4. Browser fallback: only when the page refused us and we still have
-    #    nothing. A 200 page with no links means the paper has no supplement.
-    #    Worth one attempt: this is what reaches a page behind a challenge whose
-    #    links are server-rendered but not served to a plain client.
-    if not found.links and refused and settings.supp_enabled and not answered:
+        if _looks_like_challenge(html) or len(html) < 5000:
+            # 200, but not the article: a challenge, a consent wall or a stub.
+            # Treat it exactly like a refusal so the browser gets its turn —
+            # and keep trying the remaining URLs rather than giving up.
+            found.notes.append(
+                f"{url[:80]}: not the article page ({len(html)} bytes, "
+                "challenge/consent shell)"
+            )
+            continue
+
+        found.page_read = True
+        found.confident = len(html) > 20000
+        found.article_url = found.article_url or url
+        absorb(links_from_html(html, url), "landing-page", url)
+        if found.links:
+            break
+        skipped = skipped_summary(html, url)
+        if skipped:
+            detail = ", ".join(f"{name} ×{count}" for name, count in sorted(skipped.items()))
+            found.notes.append(
+                f"article page read ({len(html) // 1024} KB); it lists only {detail} "
+                "-- deliberately not taken as the appendix"
+            )
+
+        # No file on the page: some publishers put the files one hop away,
+        # behind a "Supplementary data" page (IOP) rather than inline.
+        for hub in hub_links(html, url):
+            hub_html, hub_err = await _get_html(hub, fresh=force)
+            if not hub_html:
+                found.notes.append(f"{hub[:80]}: {hub_err}")
+                continue
+            absorb(links_from_html(hub_html, hub), "landing-page-hub", hub)
+            if found.links:
+                break
+        if found.links:
+            break
+        if found.confident:
+            # A well-formed article page with nothing on it IS the answer. Only
+            # a weak page is worth re-trying through the next URL (doi.org,
+            # which redirects to the same publisher).
+            break
+        continue
+
+    # 4. Browser fallback. Reached when no trustworthy article page could be
+    #    read at all — the exact case the first version missed: `_get_html`
+    #    answers a 200 consent stub without error, so "we read the page" was
+    #    true of a document that was not the article, and the browser was
+    #    skipped.
+    if (
+        not found.links
+        and settings.supp_enabled
+        and not answered
+        and not (found.page_read and found.confident)
+    ):
         # `doi.org` rather than the publisher table's article URL: the table
         # exists to reach a PDF, and for Science it names the *reader* view
         # (`/doi/reader/…`), which renders without the supplementary section.
@@ -836,6 +1014,7 @@ async def discover(doi: str) -> Discovery:
         page, err = await _browser_html(target)
         if page is not None and page.body:
             found.page_read = True
+            found.confident = True
             found.article_url = found.article_url or page.base
             found.links.append(
                 SuppLink(
@@ -849,19 +1028,42 @@ async def discover(doi: str) -> Discovery:
             found.sources.append("browser-direct")
         elif page is not None and page.docs:
             found.page_read = True
-            found.confident = found.confident or max(len(doc) for doc in page.docs) > 20000
+            # NOT confident, deliberately. A browser render is what we do when
+            # the plain page could not be read, and publishers hide the SI block
+            # from a session without entitlement (AIP is the measured case).
+            # Absence of evidence here is not evidence of absence, so this
+            # yields `unresolved` — retried — rather than a frozen "none".
             found.article_url = found.article_url or page.base
             before = len(found.links)
             # Both variants: the rendered DOM and the HTML the server sent.
             for doc in page.docs:
                 absorb(links_from_html(doc, page.base), "landing-page-browser", page.base)
+                if not found.links:
+                    for hub in hub_links(doc, page.base):
+                        hub_html, hub_err = await _get_html(hub, fresh=force)
+                        if hub_html:
+                            absorb(links_from_html(hub_html, hub), "landing-page-hub", hub)
+                            if found.links:
+                                break
             if len(found.links) == before:
                 found.notes.append(
                     "rendered the article page in the browser: neither the DOM "
-                    "nor the server HTML lists supplementary links"
+                    "nor the server HTML lists supplementary links — which for "
+                    "a login-gated publisher does not prove there is none"
                 )
         else:
             found.notes.append(f"browser: {err}")
+
+    # 5. Last resort: the publisher's known SI URL, which needs no page at all.
+    if not found.links and settings.supp_enabled and not answered:
+        templates = template_links(doi)
+        if templates:
+            found.notes.append(
+                "no readable page; trying the publisher's known supplement URL"
+            )
+            for link in templates:
+                found.links.append(link)
+            found.sources.append("template")
 
     if found.links:
         found.links.sort(key=lambda link: -link.score)
@@ -958,6 +1160,8 @@ def _suffix_for(url: str, content_type: str, data: bytes) -> str:
         return ".pdf"
     if data[:2] == b"PK":
         return ".zip"
+    if data[4:8] == b"ftyp":
+        return ".mp4"  # an extension-less "Supplementary Video" used to land as .bin
     ctype = (content_type or "").split(";")[0].strip().lower()
     if ctype in _CT_SUFFIX:
         return _CT_SUFFIX[ctype]
@@ -1081,7 +1285,7 @@ def _save(result: SuppResult) -> None:
         "notes": result.notes[:12],
         "md_path": result.md_path,
         "chars": result.chars,
-        "fetched_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "fetched_at": result.fetched_at or time.strftime("%Y-%m-%d %H:%M:%S"),
         "files": [
             {
                 "name": f.name,
@@ -1154,6 +1358,7 @@ def _from_index(key: str, data: dict) -> SuppResult | None:
         sources=[str(item) for item in (data.get("sources") or [])],
         notes=[str(item) for item in (data.get("notes") or [])],
         cached=True,
+        fetched_at=str(data.get("fetched_at") or ""),
     )
 
 
@@ -1162,6 +1367,13 @@ def _load(key: str) -> SuppResult | None:
     if not data:
         return None
     return _from_index(key, data)
+
+
+# How long an "unresolved" verdict is trusted before another attempt is made.
+# It is NOT a final answer (that would re-freeze the bug this exists to fix):
+# it only stops a paper read in a loop from opening a browser session every
+# time. `force` ignores it.
+UNRESOLVED_RETRY_SECONDS = 2 * 3600
 
 
 def _needs_retry(result: SuppResult) -> bool:
@@ -1265,6 +1477,13 @@ async def ensure(
     # 1. Cached? Then the only work left is a conversion that previously failed.
     if not force:
         cached = _load(key)
+        if cached is not None and cached.status == "unresolved":
+            # Not a verdict, so it may be retried — but not on every read.
+            if cached.age() < UNRESOLVED_RETRY_SECONDS:
+                cached.seconds = time.monotonic() - started
+                return cached
+            logger.info("re-examining %s: the last attempt could not read the page", doi)
+            cached = None
         if (
             cached is not None
             and cached.status in ("ok", "partial", "none")
@@ -1285,7 +1504,7 @@ async def ensure(
 
     # 2. Discover.
     try:
-        found = await discover(doi)
+        found = await discover(doi, force=force)
     except Exception as exc:  # noqa: BLE001
         logger.warning("supplement discovery failed for %s: %s", doi, exc)
         result.status = "unreachable"
@@ -1297,13 +1516,20 @@ async def ensure(
     result.notes.extend(found.notes)
 
     if not found.links:
-        # "Nothing there" and "could not look" are different answers, and only
-        # the first is worth remembering.
-        result.status = "none" if (found.page_read and found.confident) else "unreachable"
-        if result.status == "none":
-            _save(result)
+        # Three answers, not two: the page listed nothing, the page was never
+        # read, or the page was read but could not be trusted. Only the first
+        # is a verdict worth storing as one; the third is stored with a retry
+        # window so a reader is never told "this paper has no appendix" because
+        # a consent wall answered 200 that afternoon.
+        result.status = "none" if (found.page_read and found.confident) else "unresolved"
+        if not result.notes:
+            result.notes.append("the article page lists no supplementary material")
+        _save(result)  # written for every status: an empty `notes` is unreadable
         result.seconds = time.monotonic() - started
-        logger.info("supplement: %s for %s", result.status, doi)
+        logger.info(
+            "supplement: %s for %s (%d bytes of page read, %d note(s))",
+            result.status, doi, len(found.notes), len(result.notes),
+        )
         return result
 
     # 3. Download each link, bounded by count, per-file size, total size, time.

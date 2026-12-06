@@ -220,10 +220,17 @@ async def fetch_paper_supplements(
     force: bool = False,
 ) -> str:
     """Return {status, files, md_path} for the paper's supplementary material."""
-    try:
-        normalised = check(doi, session_id or None) if validate else storage.normalize_doi(doi)
-    except Denied as exc:
-        return _fail(exc.reason, code=exc.code)
+    normalised = storage.normalize_doi(doi)
+    # Authorisation is for *downloading a paper*, and the article of a paper
+    # this project already holds is not being downloaded again. Requiring the
+    # search-cache entry here would refuse exactly the backfill this tool
+    # exists for — the trap `get_paper` documents for cached papers.
+    already_local = bool(storage.read_md(storage.doi_to_key(normalised)))
+    if validate and not already_local:
+        try:
+            normalised = check(doi, session_id or None)
+        except Denied as exc:
+            return _fail(exc.reason, code=exc.code)
 
     try:
         result = await pipeline.ensure_supplements(doi=normalised, title=title, force=force)

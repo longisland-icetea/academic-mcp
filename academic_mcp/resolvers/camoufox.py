@@ -1805,14 +1805,25 @@ def aps_journal(doi: str) -> str:
     return _APS_JOURNAL.get(stem, "")
 
 
+_APS_SECTIONS = {"abstract", "fulltext", "pdf", "e", "supplemental"}
+
+
+def aps_journal_from_url(page_url: str) -> str:
+    """The journal code from a landed APS URL, or "" when it does not carry one.
+
+    `journals.aps.org/prb/abstract/<doi>` carries it; `link.aps.org/doi/<doi>`
+    does not — and that is where doi.org now lands (measured 2026-12-07), which
+    made the old code treat "doi" as the journal and ask a URL that 403s.
+    """
+    segments = [seg for seg in urlparse(page_url).path.split("/") if seg]
+    if len(segments) >= 2 and segments[1] in _APS_SECTIONS and segments[0] != "doi":
+        return segments[0]
+    return ""
+
+
 def _aps_section_url(page_url: str, doi: str) -> str:
     """Origin + journal + the supplemental section path, from a landed URL."""
-    parts = urlparse(page_url)
-    if "aps.org" in parts.netloc:
-        segments = [seg for seg in parts.path.split("/") if seg]
-        if len(segments) >= 2 and segments[0] not in ("abstract", "fulltext", "pdf"):
-            return f"{parts.scheme}://{parts.netloc}/{segments[0]}/supplemental/{doi}"
-    journal = aps_journal(doi)
+    journal = aps_journal_from_url(page_url) or aps_journal(doi)
     return f"https://journals.aps.org/{journal}/supplemental/{doi}"
 
 
@@ -1867,6 +1878,17 @@ async def _aps_supplement_once(
 ) -> list[dict] | None:
     """One session: land on the article, ask its section endpoint, take files."""
     await _with_cf_bypass(page, doi=doi, goto_url=f"https://doi.org/{doi}")
+    journal = aps_journal_from_url(page.url) or aps_journal(doi)
+    if not aps_journal_from_url(page.url) and journal:
+        # doi.org landed somewhere that is not the journal page (link.aps.org),
+        # so the session has no clearance on journals.aps.org yet. Ask for the
+        # article there directly — the section endpoint is on that host.
+        await _with_cf_bypass(
+            page,
+            doi=doi,
+            goto_url=f"https://journals.aps.org/{journal}/abstract/{doi}",
+            prefix="  [aps] ",
+        )
     section = _aps_section_url(page.url, doi)
     origin = "{0.scheme}://{0.netloc}".format(urlparse(section))
     try:
