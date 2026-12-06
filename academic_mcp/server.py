@@ -64,7 +64,11 @@ mcp = MCPServer(
 #     returned DOIs being written to THAT session's search cache; an older
 #     server accepts the call and files them under `default`, which makes
 #     `validate_doi` reject them later.
-CONTRACT_VERSION = 4
+# 5 — paper downloads also obtain the supplementary material: `fetch_paper_text`
+#     and `fetch_paper_pdf` gained `include_supp`, `get_paper` reports it, and
+#     `fetch_paper_supplements` is new. An older server accepts `include_supp`
+#     and silently ignores it, so a client that cares must compare this number.
+CONTRACT_VERSION = 5
 
 
 def _payload(obj: Any) -> str:
@@ -99,6 +103,7 @@ async def fetch_paper_text(
     session_id: str = "",
     validate: bool = True,
     force: bool = False,
+    include_supp: bool = True,
 ) -> str:
     """Return the paper's Markdown text (or a structured error).
 
@@ -109,6 +114,7 @@ async def fetch_paper_text(
         session_id: pi session id for the search-cache check (defaults to $PI_SESSION).
         validate: Check the DOI against this session's search cache.
         force: Ignore cached Markdown and re-download.
+        include_supp: Also download and convert the supplementary material.
     """
     try:
         normalised = check(doi, session_id or None) if validate else storage.normalize_doi(doi)
@@ -121,6 +127,7 @@ async def fetch_paper_text(
             title=title,
             first_author=first_author,
             force=force,
+            include_supp=include_supp,
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("fetch_paper_text failed for %s", normalised)
@@ -135,9 +142,31 @@ async def fetch_paper_text(
         f"# {title or outcome.doi or 'Paper'}\n\n"
         f"<!-- academic-mcp: doi={outcome.doi} key={outcome.key} "
         f"strategy={outcome.strategy} source={outcome.source} "
-        f"pdf={outcome.pdf_path} md={outcome.md_path} -->\n\n"
+        f"pdf={outcome.pdf_path} md={outcome.md_path} "
+        f"supp={outcome.supp.md_path if outcome.supp else ''} -->\n\n"
     )
-    return header + outcome.text
+    # The appendix is listed, never inlined: it is often another 20–40 pages,
+    # and the caller reads it only when the derivation matters.
+    return header + outcome.text + _supp_footer(outcome.supp)
+
+
+def _supp_footer(supp: Any) -> str:
+    """A short, path-only block describing the supplementary material."""
+    if supp is None:
+        return ""
+    lines = ["", "", "---", "", f"## Supplementary material — {supp.summary()}", ""]
+    if supp.files:
+        for item in supp.files:
+            state = "converted" if item.converted else ("stored" if item.ok else f"failed: {item.error}")
+            target = item.md_path or item.path
+            lines.append(f"- {item.name} — {item.kind}, {state}" + (f": {target}" if target else ""))
+        if supp.md_path:
+            lines.extend(["", f"Combined Markdown (read this, offset/limit): {supp.md_path}"])
+    else:
+        lines.append("- none found")
+        for note in supp.notes[:3]:
+            lines.append(f"- ({note})")
+    return "\n".join(lines) + "\n"
 
 
 @mcp.tool(
@@ -153,6 +182,7 @@ async def fetch_paper_pdf(
     first_author: str = "",
     session_id: str = "",
     validate: bool = True,
+    include_supp: bool = True,
 ) -> str:
     """Return the path to the cached/downloaded PDF."""
     try:
@@ -161,11 +191,57 @@ async def fetch_paper_pdf(
         return _fail(exc.reason, code=exc.code)
 
     outcome = await pipeline.get_pdf(
-        doi=normalised, title=title, first_author=first_author
+        doi=normalised, title=title, first_author=first_author,
+        include_supp=include_supp,
     )
     if not outcome.ok:
         return _fail(outcome.error or "download failed", attempts=[a.as_dict() for a in outcome.attempts])
     return _payload(outcome.as_dict())
+
+
+@mcp.tool(
+    name="fetch_paper_supplements",
+    description=(
+        "Download a paper's supplementary material and convert it to Markdown. "
+        "This is the appendix — SI / Supporting Information / Supplemental Material / "
+        "Document S1 / ancillary files — which every publisher names differently, so "
+        "discovery reads the paper's own landing page instead of guessing a URL. "
+        "Idempotent: a stored index is reused, and a conversion that previously "
+        "failed is retried without re-downloading. `force` re-discovers from scratch. "
+        "Use it on its own only when the article is already local; the normal path "
+        "is fetch_paper_text / get_paper, which do this automatically."
+    ),
+)
+async def fetch_paper_supplements(
+    doi: str,
+    title: str = "",
+    session_id: str = "",
+    validate: bool = True,
+    force: bool = False,
+) -> str:
+    """Return {status, files, md_path} for the paper's supplementary material."""
+    try:
+        normalised = check(doi, session_id or None) if validate else storage.normalize_doi(doi)
+    except Denied as exc:
+        return _fail(exc.reason, code=exc.code)
+
+    try:
+        result = await pipeline.ensure_supplements(doi=normalised, title=title, force=force)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("fetch_paper_supplements failed for %s", normalised)
+        return _fail(f"{type(exc).__name__}: {exc}")
+
+    if result is None:
+        return _fail("supplementary material is disabled (ACADEMIC_SUPP_ENABLED=false)")
+
+    body = result.as_dict()
+    body["ok"] = result.status in ("ok", "none")
+    body["hint"] = (
+        "Read `md_path` with the read tool (offset/limit) to see the converted "
+        "appendix. `status: none` means the publisher page lists no supplementary "
+        "material — that is an answer, not a failure; do not retry it."
+    )
+    return _payload(body)
 
 
 @mcp.tool(
@@ -285,6 +361,10 @@ async def health() -> str:
         "cache": {
             "pdfs": _count(settings.pdf_dir, "*.pdf"),
             "markdown": _count(settings.md_dir, "*.md"),
+            # One index per paper whose supplementary material was examined,
+            # whether or not it had any — that is what makes the second read
+            # of a paper cheap.
+            "supplement_papers": _count(settings.supp_dir, "*/index.json"),
         },
         "resolvers": {
             "calls": STATS.calls,

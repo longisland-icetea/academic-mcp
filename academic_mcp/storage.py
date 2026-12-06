@@ -1,7 +1,13 @@
-"""Filesystem storage for downloaded PDFs and converted Markdown.
+"""Filesystem storage for downloaded PDFs, supplements and converted Markdown.
 
 Everything is keyed by a DOI-derived safe filename so that cache lookups are
 pure string operations and independent of which resolver produced the file.
+
+Supplement layouts are *directories*, not single files, because one paper may
+carry several of them (Springer Nature ships "Supplementary Information" and
+"Peer Review File" separately; APS ships one PDF per figure).  Each directory
+keeps the index that names them, so an interrupted run is visible rather than
+silently half-cached.
 """
 
 from __future__ import annotations
@@ -59,6 +65,43 @@ def pdf_path(key: str) -> Path:
 
 def md_path(key: str) -> Path:
     return settings.md_dir / f"{key}.md"
+
+
+def supp_dir(key: str) -> Path:
+    """Directory holding one paper's supplementary files and their index."""
+    return settings.supp_dir / key
+
+
+def supp_index_path(key: str) -> Path:
+    return supp_dir(key) / "index.json"
+
+
+def read_supp_index(key: str) -> dict | None:
+    """The stored supplement index, or None when absent or unreadable."""
+    import json
+
+    path = supp_index_path(key)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_supp_index(key: str, data: dict) -> Path:
+    import json
+
+    directory = supp_dir(key)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = supp_index_path(key)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Atomic replace: a reader must never observe a half-written index and
+    # conclude the paper has no supplements.
+    tmp.replace(path)
+    return path
 
 
 def is_valid_pdf(path: Path) -> bool:

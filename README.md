@@ -24,8 +24,9 @@ Everything that needs Python lives here. A client only sends tool calls.
 | `citation_chain` | Forward / backward citation expansion from seed DOIs (OpenAlex). Pass `session_id` so the results are authorised for download by that session. |
 | `memory` | Per-project research memory: `working-memory`, `session-key`, `update`, `list`, `get`, `goal`, `note`, `finding`, `unresolved`, `progress`, `resume`, `delete-paper`, `dump`. |
 | `telemetry` | Read a session's tool-call log. |
-| `fetch_paper_text` | DOI → full text (Markdown), cached under `<data_dir>/texts/`. |
-| `fetch_paper_pdf` | DOI → PDF path only (no conversion). |
+| `fetch_paper_text` | DOI → full text (Markdown), cached under `<data_dir>/texts/`. Also fetches the supplementary material unless `include_supp=false`. |
+| `fetch_paper_pdf` | DOI → PDF path only (no conversion of the article; the supplement is still fetched). |
+| `fetch_paper_supplements` | DOI → supplementary material (SI / supporting information / appendix / ancillary files) downloaded, cached under `<data_dir>/supp/` and converted. Idempotent; retries a conversion that failed without re-downloading. |
 | `convert_document` | Any document (local path **or URL**) → Markdown: PDF, Word, PPT, Excel, images, HTML. Returns path + outline + page→line map. |
 | `validate_doi` | May this DOI be downloaded in this session? (no network) |
 | `contract` | Machine-readable tool contract: every tool with its required/optional arguments. Clients validate against it instead of assuming names. |
@@ -44,7 +45,7 @@ The essentials:
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `ACADEMIC_DATA_DIR` | library root: project memory JSON, `pdfs/`, `texts/`, `search_cache/`, `telemetry/` | `<MCP_HOME>/data` |
+| `ACADEMIC_DATA_DIR` | library root: project memory JSON, `pdfs/`, `texts/`, `supp/`, `search_cache/`, `telemetry/` | `<MCP_HOME>/data` |
 | `MINERU_TOKEN` | MinerU cloud PDF→Markdown (required for conversion) | — |
 | `MINERU_ACCOUNT` / `MINERU_PASSWORD` | log in at mineru.net to renew `MINERU_TOKEN` automatically; the token itself expires (14 days, measured 2026-10-19) | — |
 | `ELSEVIER_API_KEY` | Scopus search + ScienceDirect download | — |
@@ -56,6 +57,11 @@ The essentials:
 | `GFW_PROXY` | primary route for OpenAlex search / arXiv (failover hop applies here too) | — |
 | `ACADEMIC_MCP_HOST` / `ACADEMIC_MCP_PORT` | listen address | `127.0.0.1` / `8790` |
 | `ACADEMIC_DOC_CACHE` | local conversion cache | `~/.cache/academic-mcp/doc-read` |
+| `ACADEMIC_SUPP_ENABLED` | fetch the supplementary material together with the paper | `true` |
+| `ACADEMIC_SUPP_CONVERT` | MinerU-convert the supplements (costs quota) | `true` |
+| `ACADEMIC_SUPP_BROWSER` | render a Cloudflare-blocked article page in the browser to reach its SI links | `true` |
+| `ACADEMIC_SUPP_MAX_FILES` / `_MAX_BYTES` / `_TOTAL_BYTES` | caps on one paper's supplementary set | 8 / 80 MB / 250 MB |
+| `ACADEMIC_SUPP_BUDGET` | seconds for the whole supplement step (discovery + download + conversion) | `300` |
 
 Full list with defaults and tuning knobs: [`.env.example`](.env.example).
 There are two proxy settings and one Elsevier credential: `DOWNLOAD_PROXY`
@@ -175,6 +181,54 @@ escalated to a slider. For the last two, run `renew --visible` (on the desktop
 display, where you can drag the slider yourself) and the token is captured and
 stored as usual.
 
+## Supplementary material
+
+A paper is two documents more often than not: the article, and a separate file
+the publisher hosts under a name of its own choosing. Measured here:
+
+| Publisher | What it is called | Where it lives |
+|---|---|---|
+| Springer Nature | Supplementary information | `static-content.springer.com/esm/…` |
+| APS | Supplemental Material | `journals.aps.org/<j>/supplemental/…` |
+| Science | Supplementary Materials | `science.org/doi/suppl/…` |
+| Elsevier | Document S1 | `ars.els-cdn.com/…-mmc1.pdf` |
+| Wiley | Supporting Information | `…/action/downloadSupplement?…&file=…pdf` |
+| arXiv | Ancillary files | `arxiv.org/src/<id>/anc/…` |
+| PMC / BMC / PLOS | Additional file | `…/bin/…` |
+
+So no name can be hard-coded and no URL can be built from the DOI alone. The
+downloader therefore *reads the paper's own page* (`supplement.py`): it collects
+the anchors, and accepts one only when it carries a supplement cue **and**
+points at a storable document. Two exclusions do most of the work — the
+article's own PDF (`/pdf/`, `/pdfdirect/`, `<slug>.pdf`), which every publisher
+links next to the supplement, and editorial material that is not the appendix
+(`Peer Review File`, `Reporting Summary`, `Source Data`).
+
+Discovery routes, in order:
+
+1. **arXiv ancillary files** — free, and the only route that works when the
+   publisher page is paywalled;
+2. **the article landing page** over plain HTTP (Nature/Springer, MDPI, IOP,
+   PLOS, BMC, PMC, and anything else that server-renders its links);
+3. **the same page in the browser** — only when HTTP was *refused* (403/429),
+   never when it succeeded with no links: that would mean the paper has none.
+   This is what reaches Cloudflare-fronted publishers, at a cost of ~20–60 s
+   paid once per paper.
+
+Each file is stored in `<data_dir>/supp/<doi_key>/`, converted with MinerU when
+it is a document (a zip or a code listing is stored, not converted), and
+summarised into one `supplementary.md` — the path a reader opens. `index.json`
+is the state: it names every file, whether it downloaded, and whether it
+converted, so an interrupted run resumes instead of re-downloading, and a
+conversion failure costs only the conversion.
+
+The step is **best-effort and separate**: `get_paper` reports it as `supp` next
+to the article, and a paywalled or missing SI never turns a downloaded paper
+into a failed one. `status: none` means the page listed none — an answer, not a
+failure. Publishers that populate the SI section with JavaScript and leave it
+empty for a session without entitlement (APS is the measured case) end there,
+and `notes` says so rather than pretending the paper has no appendix.
+
 ## Resolver order
 
 Cheap and reliable first, expensive and fragile last:
@@ -231,6 +285,7 @@ academic-mcp/
 │   ├── config.py            # env + .env settings
 │   ├── server.py            # MCP tools (incl. contract / health)
 │   ├── pipeline.py          # cache → resolve → convert
+│   ├── supplement.py        # SI discovery → download → convert (the appendix)
 │   ├── mineru.py            # MinerU cloud API (the only converter)
 │   ├── mineru_auth.py       # token expiry, storage and automatic renewal
 │   ├── storage.py           # DOI→key, cache validity

@@ -15,7 +15,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import mineru, storage
+from . import mineru, storage, supplement
 from .config import settings
 from .resolvers import Attempt, Paper, plan, run
 
@@ -53,6 +53,11 @@ class FetchOutcome:
     source: str = ""  # "cache" | "download" | "convert"
     attempts: list[Attempt] = field(default_factory=list)
     error: str = ""
+    # The paper's supplementary material. Deliberately a separate field rather
+    # than a merged text: the appendix is a different document with its own
+    # path, and folding it into the article's Markdown would make every reader
+    # pay for it whether or not it wanted the derivation.
+    supp: supplement.SuppResult | None = None
 
     def succeed(self, text: str, strategy: str, source: str) -> FetchOutcome:
         self.ok = True
@@ -73,6 +78,7 @@ class FetchOutcome:
             "strategy": self.strategy,
             "source": self.source,
             "attempts": [a.as_dict() for a in self.attempts],
+            "supp": self.supp.as_dict() if self.supp is not None else None,
             "error": self.error,
         }
 
@@ -129,23 +135,63 @@ async def _resolve(paper: Paper, outcome: FetchOutcome) -> bytes | None:
     return None
 
 
-async def get_text(
-    doi: str = "",
-    title: str = "",
-    first_author: str = "",
-    *,
-    force: bool = False,
-) -> FetchOutcome:
-    """Return the full text (Markdown) of a paper, downloading if needed."""
-    if not doi and not title:
-        return FetchOutcome(ok=False, error="either doi or title is required")
+async def _supplements(
+    doi: str, title: str, key: str, *, force: bool
+) -> supplement.SuppResult | None:
+    """Fetch this paper's supplementary material — never failing the paper.
 
-    settings.ensure_dirs()
-    doi = storage.normalize_doi(doi)
-    key = _resolve_key(doi, title)
+    Under its own per-key lock, released by the article's step before this one
+    starts: converting an SI takes a minute, and a second reader who only wants
+    the article must not queue behind it. Two concurrent readers of the *same*
+    paper still collapse into one supplement pass.
+    """
+    if not settings.supp_enabled or not key:
+        return None
+    async with await _lock_for(f"supp:{key}"):
+        try:
+            return await asyncio.wait_for(
+                supplement.ensure(doi=doi, key=key, title=title, force=force),
+                # The inner budget bounds the work; this bounds the call even if
+                # a publisher stalls a page fetch that the inner budget cannot
+                # interrupt (a blocking httpx read only ends at its timeout).
+                timeout=max(60.0, settings.supp_budget) + 120.0,
+            )
+        except TimeoutError:
+            logger.warning("supplement step exceeded its budget for %s", doi)
+            return supplement.SuppResult(
+                status="partial", key=key, doi=doi,
+                notes=["supplement step timed out"],
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("supplement step failed for %s: %s", doi, exc)
+            return supplement.SuppResult(
+                status="unreachable", key=key, doi=doi,
+                notes=[f"{type(exc).__name__}: {exc}"[:200]],
+            )
+
+
+async def ensure_supplements(
+    doi: str = "", title: str = "", *, key: str = "", force: bool = False
+) -> supplement.SuppResult | None:
+    """Fetch only the supplementary material (article already on disk).
+
+    The ``get_paper`` tool uses this when the article is cached: without it, a
+    paper downloaded before this feature existed would never get its appendix,
+    because the cached path returns before the pipeline is ever called.
+    """
+    if not settings.supp_enabled:
+        return None
+    key = key or _resolve_key(storage.normalize_doi(doi), title)
     if not key:
-        return FetchOutcome(ok=False, error="could not derive a storage key")
+        return None
+    settings.ensure_dirs()
+    return await _supplements(storage.normalize_doi(doi), title, key, force=force)
 
+
+async def _text(
+    doi: str, title: str, first_author: str, *, key: str, force: bool
+) -> FetchOutcome:
+    """Cache → convert → network, under the per-key lock."""
     outcome = FetchOutcome(ok=False, key=key, doi=doi)
 
     # 1. Markdown cache.
@@ -211,8 +257,51 @@ async def get_text(
         return outcome
 
 
-async def get_pdf(doi: str = "", title: str = "", first_author: str = "") -> FetchOutcome:
-    """Return the path to a downloaded PDF (no conversion)."""
+async def get_text(
+    doi: str = "",
+    title: str = "",
+    first_author: str = "",
+    *,
+    force: bool = False,
+    include_supp: bool = True,
+) -> FetchOutcome:
+    """Return the full text (Markdown) of a paper, downloading if needed.
+
+    ``include_supp`` (default true) also obtains the paper's supplementary
+    material: the appendix is a separate document under a publisher-chosen name,
+    so it is stored and converted separately and reported in ``outcome.supp``.
+    That step is best-effort — it can be missing, paywalled or slow, and none of
+    those turn a downloaded paper into a failed one.
+    """
+    if not doi and not title:
+        return FetchOutcome(ok=False, error="either doi or title is required")
+
+    settings.ensure_dirs()
+    doi = storage.normalize_doi(doi)
+    key = _resolve_key(doi, title)
+    if not key:
+        return FetchOutcome(ok=False, error="could not derive a storage key")
+
+    outcome = await _text(doi, title, first_author, key=key, force=force)
+    # Outside the article's lock on purpose — see `_supplements`.
+    if include_supp and outcome.ok:
+        outcome.supp = await _supplements(doi, title, key, force=force)
+    return outcome
+
+
+async def get_pdf(
+    doi: str = "",
+    title: str = "",
+    first_author: str = "",
+    *,
+    include_supp: bool = True,
+) -> FetchOutcome:
+    """Return the path to a downloaded PDF (no conversion of the article).
+
+    Supplements are still fetched and converted when ``include_supp`` is set:
+    asking for the PDF of a paper without its appendix has the same problem as
+    asking for the text without it.
+    """
     if not doi and not title:
         return FetchOutcome(ok=False, error="either doi or title is required")
     settings.ensure_dirs()
@@ -229,24 +318,28 @@ async def get_pdf(doi: str = "", title: str = "", first_author: str = "") -> Fet
             outcome.pdf_path = str(pdf)
             outcome.strategy = "cache"
             outcome.source = "cache"
-            return outcome
-        if pdf.exists():
-            storage.discard_invalid_pdf(pdf)
+        else:
+            if pdf.exists():
+                storage.discard_invalid_pdf(pdf)
 
-        paper = Paper(doi=doi, title=title, first_author=first_author, key=key)
-        try:
-            data = await asyncio.wait_for(
-                _resolve(paper, outcome), timeout=settings.download_budget
-            )
-        except TimeoutError:
-            outcome.error = f"download exceeded {settings.download_budget:.0f}s budget"
-            return outcome
+            paper = Paper(doi=doi, title=title, first_author=first_author, key=key)
+            try:
+                data = await asyncio.wait_for(
+                    _resolve(paper, outcome), timeout=settings.download_budget
+                )
+            except TimeoutError:
+                outcome.error = f"download exceeded {settings.download_budget:.0f}s budget"
+                return outcome
 
-        if data and storage.looks_like_pdf(data):
-            outcome.ok = True
-            outcome.pdf_path = str(storage.write_pdf(key, data))
-            outcome.strategy = outcome.strategy or "download"
-            outcome.source = "download"
-            return outcome
-        outcome.error = "all download strategies failed"
-        return outcome
+            if data and storage.looks_like_pdf(data):
+                outcome.ok = True
+                outcome.pdf_path = str(storage.write_pdf(key, data))
+                outcome.strategy = outcome.strategy or "download"
+                outcome.source = "download"
+            else:
+                outcome.error = "all download strategies failed"
+                return outcome
+
+    if include_supp:
+        outcome.supp = await _supplements(doi, title, key, force=False)
+    return outcome

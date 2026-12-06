@@ -232,6 +232,54 @@ class Settings:
     # ── Elsevier / ScienceDirect API ───────────────────────────────────
     elsevier_api_key: str = field(default_factory=lambda: env("ELSEVIER_API_KEY"))
 
+    # ── Supplementary material ─────────────────────────────────────────
+    # A paper's appendix/supporting information is a *separate* document the
+    # publisher hosts under a name of its own choosing ("Supplementary
+    # Information", "Supplemental Material", "Supporting Information",
+    # "Ancillary files", "Document S1", ...).  These settings control whether
+    # a download also fetches it, and how much of it.
+    #
+    # On by default: a paper read without its SI is a paper half-read, and the
+    # physics papers this deployment is for routinely carry the derivation in
+    # the supplement.  A deployment that wants the old, faster behaviour sets
+    # ACADEMIC_SUPP_ENABLED=false.
+    supp_enabled: bool = field(
+        default_factory=lambda: env_bool("ACADEMIC_SUPP_ENABLED", True)
+    )
+    # Convert the supplementary PDFs with MinerU (otherwise they are only
+    # stored). Costs quota: one SI is usually 5–30 pages.
+    supp_convert: bool = field(
+        default_factory=lambda: env_bool("ACADEMIC_SUPP_CONVERT", True)
+    )
+    # When the publisher's landing page answers 403 to a plain GET, render it
+    # in the real browser and read the links from there. Without this, APS,
+    # Wiley, Science and Elsevier supplements are invisible to us — their
+    # article pages are Cloudflare-fronted. It serialises on the browser lock,
+    # so it is a per-paper cost of ~20–60 s, paid only when HTTP found nothing.
+    supp_browser: bool = field(
+        default_factory=lambda: env_bool("ACADEMIC_SUPP_BROWSER", True)
+    )
+    # Caps. A Nature paper can list five items; 8 leaves room for that without
+    # letting one "Source data" bundle of 40 files dominate a batch import.
+    supp_max_files: int = field(
+        default_factory=lambda: env_int("ACADEMIC_SUPP_MAX_FILES", 8)
+    )
+    supp_max_bytes: int = field(
+        default_factory=lambda: env_int("ACADEMIC_SUPP_MAX_BYTES", 80 * 1024 * 1024)
+    )
+    supp_total_bytes: int = field(
+        default_factory=lambda: env_int("ACADEMIC_SUPP_TOTAL_BYTES", 250 * 1024 * 1024)
+    )
+    # Whole supplement step (discover + download + convert), separate from
+    # download_budget so a slow SI conversion cannot eat the paper's budget.
+    # 300 s, not 600: clients cap one `get_paper` call at 600 s, and a supplement
+    # that runs past that would report a *failed paper* for a paper that is on
+    # disk. Everything here is resumable anyway — an interrupted run leaves its
+    # index behind, and the next call retries only what is missing.
+    supp_budget: float = field(
+        default_factory=lambda: env_float("ACADEMIC_SUPP_BUDGET", 300.0)
+    )
+
     # ── Literature search (Scopus + OpenAlex) ──────────────────────────
     openalex_api_key: str = field(default_factory=lambda: env("OPENALEX_API_KEY"))
     # Budget for one search request across every engine.
@@ -366,6 +414,11 @@ class Settings:
         return self.data_dir / "texts"
 
     @property
+    def supp_dir(self) -> Path:
+        """One subdirectory per paper for supplementary material + index."""
+        return self.data_dir / "supp"
+
+    @property
     def can_renew(self) -> bool:
         """Whether a token renewal could succeed at all.
 
@@ -400,6 +453,18 @@ class Settings:
                 continue
         if not roots:
             roots.append(self.data_dir.resolve())
+        # The library's own directories are always permitted.  `convert_document`
+        # refuses a local path for disclosure reasons — it uploads the file to
+        # MinerU — but a file this service downloaded into its own cache is not
+        # a caller-chosen path, and requiring the operator to list `data/` in
+        # ACADEMIC_DOC_ROOTS would make supplementary conversion fail on every
+        # deployment whose data dir moved.
+        try:
+            library = self.data_dir.resolve()
+            if library not in roots:
+                roots.append(library)
+        except OSError:
+            pass
         return roots
 
     @property
@@ -459,7 +524,7 @@ class Settings:
         return False
 
     def ensure_dirs(self) -> None:
-        for d in (self.pdf_dir, self.md_dir):
+        for d in (self.pdf_dir, self.md_dir, self.supp_dir):
             d.mkdir(parents=True, exist_ok=True)
 
     def as_public_dict(self) -> dict:
@@ -474,6 +539,11 @@ class Settings:
             "data_dir": str(self.data_dir),
             "pdf_dir": str(self.pdf_dir),
             "md_dir": str(self.md_dir),
+            "supp_dir": str(self.supp_dir),
+            "supp_enabled": self.supp_enabled,
+            "supp_convert": self.supp_convert,
+            "supp_browser": self.supp_browser,
+            "supp_max_files": self.supp_max_files,
             "mineru_configured": bool(self.mineru_token),
             "mineru_api_base": self.mineru_api_base,
             "mineru_model": self.mineru_model,

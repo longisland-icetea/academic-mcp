@@ -20,6 +20,7 @@ from academic_mcp.server import CONTRACT_VERSION, contract, health, mcp
 EXPECTED_TOOLS = {
     "fetch_paper_text",
     "fetch_paper_pdf",
+    "fetch_paper_supplements",
     "convert_document",
     "validate_doi",
     "get_paper",

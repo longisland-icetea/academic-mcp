@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -1404,6 +1405,116 @@ async def ensure_assets() -> None:
             return
         await asyncio.to_thread(CamoufoxResolver._ensure_assets)
         _assets_ready = True
+
+
+async def fetch_page(url: str, *, budget: float | None = None):
+    """Load a URL in the browser; return either its HTML or its binary body.
+
+    This exists for supplementary-material discovery.  APS, Wiley, Science and
+    ScienceDirect answer a plain GET with 403, so the links to a paper's
+    "Supplemental Material" are unreachable over httpx while being plainly
+    present once the page has been through a browser.  The PDF side of the same
+    problem is solved by :class:`CamoufoxResolver`; this is the other half.
+
+    Two shapes come back through the same door:
+
+    * a **PDF** — ``link.aps.org/supplemental/<doi>`` *is* the supplement, so the
+      URL answers with the file and the bytes are returned (no second download:
+      the browser's session is what made it reachable in the first place);
+    * an **HTML page** — returned rendered, after any Cloudflare challenge.
+
+    Shares the browser semaphore and the session budget with the PDF resolver,
+    so two browser sessions never run at once.  Returns ``None`` rather than
+    raising: a browser that cannot start is a missing supplement, never a
+    failed paper.
+    """
+    from camoufox import AsyncCamoufox
+
+    _clear_proxy_env()
+    await ensure_assets()
+    headful = _setup_display()
+    headless = settings.camoufox_headless
+    if headless is None:  # "auto"
+        headless = not headful
+
+    for route in _browser_routes():
+        result = None
+        async with _browser_lock:
+            try:
+                async with AsyncCamoufox(**_browser_config(headless, route)) as browser:
+                    page = await browser.new_page()
+                    try:
+                        result = await asyncio.wait_for(
+                            _fetch_page_once(page, url, budget=budget),
+                            timeout=settings.camoufox_budget,
+                        )
+                    finally:
+                        await page.close()
+            except Exception as exc:  # noqa: BLE001 — a miss, not an error
+                logger.info("browser page fetch failed for %s: %s: %s",
+                            url[:80], type(exc).__name__, str(exc)[:80])
+                continue
+        if result is not None:
+            logger.info("browser page: %s -> %d bytes html, %d bytes body",
+                        url[:80], len(result.html), len(result.body))
+            return result
+    return None
+
+
+@dataclass
+class PageResult:
+    """One browser load: rendered HTML, or the binary file at that URL."""
+
+    url: str = ""
+    html: str = ""
+    body: bytes = b""
+    content_type: str = ""
+
+
+async def _fetch_page_once(page, url: str, *, budget: float | None = None):
+    """Navigate once and read back whichever representation the URL serves."""
+    resp = None
+    try:
+        resp = await asyncio.wait_for(
+            page.goto(url, wait_until="commit", timeout=20000), timeout=25
+        )
+    except Exception as exc:  # noqa: BLE001 — a slow navigation still often lands
+        logger.debug("goto %s did not complete: %s", url[:80], type(exc).__name__)
+    ctype = ""
+    if resp is not None:
+        try:
+            ctype = (resp.headers.get("content-type") or "").lower()
+        except Exception:  # noqa: BLE001
+            ctype = ""
+
+    if "pdf" in ctype:
+        # Re-fetch through the session's cookie jar: `resp.body()` on the
+        # navigation is unreliable for a document Firefox hands to its viewer.
+        try:
+            got = await asyncio.wait_for(page.request.get(url, timeout=60000), timeout=70)
+            if got.status < 400:
+                body = await got.body()
+                if _valid(body):
+                    return PageResult(url=page.url, body=body, content_type=ctype)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("browser pdf body %s failed: %s", url[:80], type(exc).__name__)
+
+    # `_with_cf_bypass` navigates again when given a goto_url; it was already
+    # navigated above, so it only waits the challenge out here.
+    await _with_cf_bypass(page, goto_url=None, prefix="  [page] ", budget=budget or 45.0)
+    try:
+        html = await page.content()
+    except Exception:  # noqa: BLE001
+        html = ""
+    if html and len(html) > 5000:
+        return PageResult(url=page.url, html=html, content_type=ctype)
+    return None
+
+
+async def page_html(url: str, *, budget: float | None = None) -> str | None:
+    """Rendered HTML of a page, or None. Thin wrapper over :func:`fetch_page`."""
+    result = await fetch_page(url, budget=budget)
+    return result.html if result is not None and result.html else None
 
 
 class CamoufoxResolver:

@@ -141,7 +141,8 @@ def _library_note_state(session_id: str, paper_id: str, doi: str) -> tuple[bool,
 
 
 async def get_paper(doi: str = "", session_id: str = "", mode: str = "read",
-                    title: str = "", distill: bool = True) -> dict[str, Any]:
+                    title: str = "", distill: bool = True,
+                    include_supp: bool = True) -> dict[str, Any]:
     """Everything one paper needs, in ONE call: metadata, local paths, and the text.
 
     This exists because the alternative was worse for everybody. To get a single
@@ -163,9 +164,16 @@ async def get_paper(doi: str = "", session_id: str = "", mode: str = "read",
 
     `mode`:
       * ``read`` (default) — ensure the paper is on disk. If the markdown is
-        already cached this does NO network work at all and returns its path;
-        otherwise it downloads and converts, then returns the path.
+        already cached this does NO network work for the article and returns
+        its path; otherwise it downloads and converts, then returns the path.
       * ``meta`` — metadata only, never downloads.
+
+    `include_supp` (default true) also ensures the paper's supplementary
+    material — the appendix, which every publisher names differently — is on
+    disk and converted. It is reported separately (`supp`, `supp_md_path`) and
+    never affects `ok`: a paywalled SI leaves the article intact. A cached
+    article still gets its SI fetched, which is what lets papers imported
+    before this feature existed pick theirs up on the next read.
 
     `distill` is carried for the caller's benefit and changes nothing here: the
     service has no reader model. The caller decides whether to distil, and the
@@ -282,10 +290,20 @@ async def get_paper(doi: str = "", session_id: str = "", mode: str = "read",
 
     if cached is not None:
         stat = cached.stat()
+        # The article is already local, so this is the only place a paper
+        # imported before supplements existed can pick its appendix up.
+        supp = None
+        if include_supp:
+            supp = await pipeline.ensure_supplements(
+                doi=meta["doi"], title=meta["title"], key=key
+            )
         return {
             "ok": True, "mode": "read", "session_id": sid, "cached": True,
             "distill": distill, "_hadNotes": had_notes, "_noteCount": note_count,
-            "md_path": str(cached), "chars": stat.st_size, **meta,
+            "md_path": str(cached), "chars": stat.st_size,
+            "supp": supp.as_dict() if supp is not None else None,
+            "supp_md_path": supp.md_path if supp is not None else "",
+            **meta,
         }
 
     # Not on disk: this IS a download, so it needs the session's authorisation.
@@ -299,6 +317,7 @@ async def get_paper(doi: str = "", session_id: str = "", mode: str = "read",
             doi=meta["doi"],
             title=meta["title"],
             first_author=meta["first_author"],
+            include_supp=include_supp,
         )
     except Exception as exc:  # noqa: BLE001 — reported to the caller, not raised
         return {"ok": False, "doi": meta["doi"], "error": f"{type(exc).__name__}: {exc}"}
@@ -323,6 +342,8 @@ async def get_paper(doi: str = "", session_id: str = "", mode: str = "read",
         "md_path": outcome.md_path, "pdf_path": outcome.pdf_path,
         "chars": len(outcome.text or ""),
         "strategy": outcome.strategy, "source": outcome.source,
+        "supp": outcome.supp.as_dict() if outcome.supp is not None else None,
+        "supp_md_path": outcome.supp.md_path if outcome.supp is not None else "",
         **meta,
     }
 
@@ -566,16 +587,20 @@ def register(server: Any) -> None:
             "returns `needs_choice` with a shortlist instead of guessing. "
             "mode='read' (default) returns the cached path when the paper is already "
             "local, otherwise downloads and converts it; mode='meta' returns metadata "
-            "only and never downloads. `distill` is echoed back for the caller: the "
+            "only and never downloads. The paper's supplementary material is "
+            "downloaded and converted too (set include_supp=false to skip it) and "
+            "returned as `supp` / `supp_md_path`. `distill` is echoed back: the "
             "service has no reader model. Use this instead of requesting a publisher "
             "page or a metadata API directly — it applies this session's DOI "
             "authorisation and the service's resolver chain."
         ),
     )
     async def get_paper_tool(doi: str = "", session_id: str = "", mode: str = "read",
-                             title: str = "", distill: bool = True) -> str:
+                             title: str = "", distill: bool = True,
+                             include_supp: bool = True) -> str:
         return _payload(await get_paper(doi, session_id=session_id, mode=mode,
-                                        title=title, distill=distill))
+                                        title=title, distill=distill,
+                                        include_supp=include_supp))
 
     @server.tool(
         name="resolve_reference",
