@@ -208,12 +208,35 @@ Discovery routes, in order:
 
 1. **arXiv ancillary files** — free, and the only route that works when the
    publisher page is paywalled;
-2. **the article landing page** over plain HTTP (Nature/Springer, MDPI, IOP,
+2. **APS's supplemental section endpoint** — see below; it answers a question
+   no HTML scrape can;
+3. **the article landing page** over plain HTTP (Nature/Springer, MDPI, IOP,
    PLOS, BMC, PMC, and anything else that server-renders its links);
-3. **the same page in the browser** — only when HTTP was *refused* (403/429),
+4. **the same page in the browser** — only when HTTP was *refused* (403/429),
    never when it succeeded with no links: that would mean the paper has none.
    This is what reaches Cloudflare-fronted publishers, at a cost of ~20–60 s
-   paid once per paper.
+   paid once per paper. Both the rendered DOM *and* the HTML the server sent are
+   parsed: they are different documents, and which one carries the supplement
+   table varies by publisher (Wiley's is only in the server HTML).
+
+Two publisher-specific paths are worth knowing about because they defeat the
+naive approach:
+
+* **APS** renders `<div id="supplemental-content" data-loaded="no">` and fills
+  it from `/prb/supplemental/<doi>`. That endpoint answers the file list only
+  when asked with `Accept: application/json`; with the default Accept it serves
+  the degraded article page, which is why scraping the APS page for
+  "Supplemental" links never finds them. The files themselves need the same
+  Cloudflare clearance, so they are fetched in the same browser session and
+  carried back as bytes. A 404 from the endpoint means the paper genuinely has
+  no supplement — an answer, and the one that gets cached.
+* **Science and Wiley** answer the supplement URLs with 403 to a plain client
+  even after the page was readable. Wiley's file is served to a *navigation*
+  (the browser opens it in its viewer) while a `fetch` is challenged, so the
+  file is captured by navigating to it with a route interceptor. Everything is
+  validated against the URL's own extension: a Cloudflare interstitial arrives
+  as a 200 with ~600 KB of JavaScript, and storing that as the PDF is how a
+  supplement silently becomes "MinerU parsing failed".
 
 Each file is stored in `<data_dir>/supp/<doi_key>/`, converted with MinerU when
 it is a document (a zip or a code listing is stored, not converted), and
@@ -224,10 +247,13 @@ conversion failure costs only the conversion.
 
 The step is **best-effort and separate**: `get_paper` reports it as `supp` next
 to the article, and a paywalled or missing SI never turns a downloaded paper
-into a failed one. `status: none` means the page listed none — an answer, not a
-failure. Publishers that populate the SI section with JavaScript and leave it
-empty for a session without entitlement (APS is the measured case) end there,
-and `notes` says so rather than pretending the paper has no appendix.
+into a failed one. `status: none` means the page was read and lists none — an
+answer, not a failure. `status: unreachable` means we never got the page (a
+Cloudflare stub, a consent wall), which is deliberately **not** cached: the
+next read tries again. ScienceDirect currently ends there — its article page
+answers 403 and strips the supplementary block for a session without
+entitlement, so an Elsevier SI needs the PDF's own text as the lead and is not
+covered yet.
 
 ## Resolver order
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import logging
 import os
 import random
@@ -29,7 +30,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -1463,10 +1464,18 @@ async def fetch_page(url: str, *, budget: float | None = None):
 
 @dataclass
 class PageResult:
-    """One browser load: rendered HTML, or the binary file at that URL."""
+    """One browser load: rendered HTML, or the binary file at that URL.
+
+    ``htmls`` carries every variant worth reading — the rendered DOM *and* the
+    server-rendered HTML — because they are not the same document. A page can
+    render its article body by JS while the server HTML is the only place the
+    supplementary table exists (Wiley), or the other way round. Discovery parses
+    both and merges, instead of betting on one.
+    """
 
     url: str = ""
     html: str = ""
+    htmls: list[str] = field(default_factory=list)
     body: bytes = b""
     content_type: str = ""
 
@@ -1502,19 +1511,409 @@ async def _fetch_page_once(page, url: str, *, budget: float | None = None):
     # `_with_cf_bypass` navigates again when given a goto_url; it was already
     # navigated above, so it only waits the challenge out here.
     await _with_cf_bypass(page, goto_url=None, prefix="  [page] ", budget=budget or 45.0)
+    html = await _settled_content(page)
+
+    # A page whose consent manager stalls never renders: science.org's
+    # preCMP.js leaves `readyState` at "loading" with an empty <body> for as
+    # long as it is given (measured 2026-12-06), while the SAME url answers the
+    # full 408 KB article — supplementary section included — to a plain request
+    # carrying the browser's cookies. So when the DOM has no text, ask the
+    # server for the document instead of concluding "nothing here".
+    text_len = 0
     try:
-        html = await page.content()
+        text_len = await page.evaluate(
+            "() => document.body ? document.body.innerText.trim().length : 0"
+        )
     except Exception:  # noqa: BLE001
-        html = ""
-    if html and len(html) > 5000:
-        return PageResult(url=page.url, html=html, content_type=ctype)
-    return None
+        text_len = 0
+
+    # Always ask the server as well. The two documents are complementary (see
+    # `PageResult.htmls`), and one extra request inside an already-open session
+    # is far cheaper than a second browser launch later.
+    served = await _request_html(page, page.url or url)
+    if not served or len(served) < 20000:
+        # Cloudflare intermittently answers this request with a stub while the
+        # session is already cleared (measured on science.org: the same request
+        # returns 408 KB one minute and 6 KB the next). One in-session retry is
+        # ~2 s, against ~20 s for relaunching the browser — and a stub here is
+        # what makes discovery report "no supplement" for a paper that has one.
+        await asyncio.sleep(2.0)
+        again = await _request_html(page, page.url or url)
+        if again and len(again) > len(served):
+            served = again
+    if served and text_len < 500:
+        logger.info("DOM has no text (%d chars); using the server HTML", text_len)
+
+    docs: list[str] = []
+    for candidate in (html, served):
+        if candidate and len(candidate) > 5000 and candidate not in docs:
+            docs.append(candidate)
+    if not docs:
+        return None
+    primary = max(docs, key=len) if text_len < 500 else html or docs[0]
+    return PageResult(url=page.url, html=primary, htmls=docs, content_type=ctype)
+
+
+async def _request_html(page, url: str) -> str:
+    """The server-rendered HTML at `url`, with the browser's cookies."""
+    try:
+        resp = await asyncio.wait_for(
+            page.request.get(
+                url,
+                headers={"Accept": "text/html,application/xhtml+xml"},
+                timeout=40000,
+            ),
+            timeout=50,
+        )
+        if resp.status != 200:
+            return ""
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if "html" not in ctype:
+            return ""
+        return (await resp.body()).decode("utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("server HTML for %s failed: %s", url[:80], type(exc).__name__)
+        return ""
+
+
+async def _settled_content(page, *, ceiling: float = 20.0) -> str:
+    """`page.content()` once the document has stopped growing.
+
+    Measured 2026-12-06 on science.org: right after the Cloudflare handshake the
+    DOM can be a 6.9 KB stub carrying the right <title> and none of the article
+    body — so a one-shot read returns a page that looks loaded and answers "no
+    supplementary material" for a paper that has one. Reading until the length
+    stops changing costs ~2 s on a small page and gets the 402 KB article page.
+    """
+    html = ""
+    stable = 0
+    deadline = time.monotonic() + ceiling
+    while time.monotonic() < deadline:
+        try:
+            current = await page.content()
+        except Exception:  # noqa: BLE001 — a mid-navigation read is not fatal
+            current = ""
+        if len(current) > len(html) + 200:
+            html, stable = current, 0
+        else:
+            stable += 1
+            if stable >= 2 and len(html) > 3000:
+                break
+        await asyncio.sleep(1.0)
+    return html
+
+
+async def fetch_files(
+    urls: list[str], *, referer: str = "", max_bytes: int = 250 * 1024 * 1024
+) -> dict[str, bytes]:
+    """Download documents through the browser, keyed by URL.
+
+    The supplementary files of a Cloudflare-fronted publisher are not reachable
+    over httpx even when the *page* was: science.org and Wiley answer the SI URL
+    with 403 to a plain client and 200 to the session that already passed the
+    challenge (measured 2026-12-06). Since the page's own links were discovered
+    in such a session, its clearance is what has to fetch them.
+
+    One session for the whole list, seeded by navigating to ``referer`` (the
+    article page) so the domain's cookies exist before the first file request.
+    Returns only the URLs that produced bytes; a miss is the caller's to report.
+    """
+    from camoufox import AsyncCamoufox
+
+    if not urls:
+        return {}
+    _clear_proxy_env()
+    await ensure_assets()
+    headful = _setup_display()
+    headless = settings.camoufox_headless
+    if headless is None:  # "auto"
+        headless = not headful
+
+    for route in _browser_routes():
+        files: dict[str, bytes] | None = None
+        async with _browser_lock:
+            try:
+                async with AsyncCamoufox(**_browser_config(headless, route)) as browser:
+                    page = await browser.new_page()
+                    try:
+                        files = await asyncio.wait_for(
+                            _files_once(page, urls, referer, max_bytes),
+                            timeout=settings.camoufox_budget,
+                        )
+                    finally:
+                        await page.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.info("browser file fetch failed: %s: %s",
+                            type(exc).__name__, str(exc)[:80])
+                continue
+        if files:
+            return files
+    return {}
+
+
+def _plausible_file(blob: bytes | None, url: str) -> bool:
+    """Is this body the document the URL promised, or an interstitial?
+
+    A Cloudflare challenge is 640 KB of JavaScript that arrives with a 200 and
+    no useful content type — it was captured as the PDF of a Science supplement
+    before this check existed. The URL's own extension is the only claim worth
+    testing against: `.pdf` must start with ``%PDF``, an Office/ZIP file with
+    ``PK``, anything else must at least not be an HTML document.
+    """
+    if not blob or len(blob) < 200:
+        return False
+    suffix = Path(urlparse(url).path).suffix.lower()
+    if suffix == ".pdf":
+        return blob[:4] == b"%PDF"
+    if suffix in (".zip", ".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt"):
+        return blob[:2] == b"PK"
+    head = blob[:512].lstrip().lower()
+    return not (head.startswith((b"<!doctype", b"<html", b"<?xml")) or b"<html" in head)
+
+
+async def _capture_file(page, url: str, timeout: float = 40.0) -> bytes | None:
+    """Get a document by NAVIGATING to it, with a route interceptor capturing it.
+
+    `page.request.get` is the cheap way and works for APS, but Wiley answers it
+    403 while the very same URL is served to a top-level navigation (measured
+    2026-12-06: the browser opened it in its PDF viewer). Cloudflare lets a
+    document navigation through where it challenges a fetch. Route interception
+    rather than `response.body()` because the viewer consumes the body first
+    ("body evicted"), which is the same reason `_capture_pdf_route` exists.
+    """
+    from playwright.async_api import Route
+
+    captured: list[bytes] = []
+
+    async def _intercept(route: Route) -> None:
+        request_url = route.request.url or ""
+        if any(host in request_url.lower() for host in _CF_HOSTS):
+            await route.continue_()
+            return
+        try:
+            resp = await route.fetch()
+            try:
+                body = await resp.body()
+            except Exception:  # noqa: BLE001
+                body = b""
+            # Only the response to the URL we asked for, judged against THAT
+            # url's extension. A challenge's own XHR would otherwise be accepted
+            # as "not HTML" and stored as the paper's supplement.
+            if url in request_url and _plausible_file(body, url):
+                captured.append(body)
+            await route.fulfill(response=resp)
+        except Exception:  # noqa: BLE001
+            try:
+                await route.continue_()
+            except Exception:  # noqa: BLE001
+                pass
+
+    await page.route("**/*", _intercept)
+    try:
+        # `_with_cf_bypass` navigates and waits out a challenge; a bare goto
+        # would capture the challenge page itself and call it the supplement.
+        await asyncio.wait_for(
+            _with_cf_bypass(page, goto_url=url, prefix="  [file] ", budget=30.0),
+            timeout=timeout,
+        )
+        await asyncio.sleep(1.5)
+        if not captured:
+            # The first navigation went to the challenge instead of the file.
+            # Once solved, the same navigation returns the document itself.
+            try:
+                await asyncio.wait_for(
+                    page.goto(url, wait_until="commit", timeout=25000), timeout=timeout
+                )
+                await asyncio.sleep(2.0)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as exc:  # noqa: BLE001 — the capture may still have happened
+        logger.info("file navigation %s: %s", url[:80], type(exc).__name__)
+    finally:
+        try:
+            await page.unroute("**/*")
+        except Exception:  # noqa: BLE001
+            pass
+    return captured[0] if captured else None
+
+
+async def _files_once(
+    page, urls: list[str], referer: str, max_bytes: int
+) -> dict[str, bytes]:
+    if referer:
+        await _with_cf_bypass(page, goto_url=referer, prefix="  [files] ", budget=35.0)
+    out: dict[str, bytes] = {}
+    total = 0
+    for url in urls:
+        blob: bytes | None = None
+        # Cheap path first: a plain request in the browser's context.
+        try:
+            resp = await asyncio.wait_for(page.request.get(url, timeout=45000), timeout=55)
+            if resp.status == 200:
+                candidate = await resp.body()
+                if _plausible_file(candidate, url):
+                    blob = candidate
+        except Exception as exc:  # noqa: BLE001
+            logger.info("browser request %s failed: %s", url[:80], type(exc).__name__)
+
+        if blob is None:
+            # The publisher challenged the fetch: navigate, as a reader would.
+            blob = await _capture_file(page, url)
+        if blob is None:
+            logger.info("browser file %s could not be obtained", url[:90])
+            continue
+        total += len(blob)
+        if max_bytes and total > max_bytes:
+            logger.info("browser file fetch stopped at the size cap")
+            break
+        out[url] = blob
+        logger.info("browser file: %s -> %d bytes", url[:90], len(blob))
+    return out
 
 
 async def page_html(url: str, *, budget: float | None = None) -> str | None:
     """Rendered HTML of a page, or None. Thin wrapper over :func:`fetch_page`."""
     result = await fetch_page(url, budget=budget)
     return result.html if result is not None and result.html else None
+
+
+# APS publishes the supplemental material through a JSON section endpoint, not
+# as links in the page: `/prb/supplemental/<doi>` answers
+# `{"components": [{"link": {"url": "/prb/supplemental/<doi>/Supplemental.pdf"}}]}`
+# — but only when asked with `Accept: application/json`. With the default Accept
+# it answers the degraded article page instead (measured 2026-12-06), which is
+# why scraping the page for "Supplemental" links never finds them, and why the
+# section stays empty in the DOM: the page's own JS fetches this endpoint.
+_APS_JOURNAL = {
+    "physrevlett": "prl", "physrevb": "prb", "physreva": "pra",
+    "physrevc": "prc", "physrevd": "prd", "physreve": "pre",
+    "physrevx": "prx", "physrevresearch": "prresearch",
+    "physrevapplied": "prapplied", "physrevmaterials": "prmaterials",
+    "physrevfluids": "prfluids", "revmodphys": "rmp", "prxquantum": "prxquantum",
+    "prxenergy": "prxenergy", "prxlife": "prxlife", "physrevphysics": "physics",
+}
+
+
+def aps_journal(doi: str) -> str:
+    """The URL segment APS uses for this DOI's journal ("prb", "prl", …).
+
+    The landing page's own URL is authoritative and is preferred by the caller;
+    this is the fallback for a session that never got there.
+    """
+    suffix = doi.split("/", 1)[-1]
+    stem = re.split(r"[.\d]", suffix, maxsplit=1)[0].lower()
+    return _APS_JOURNAL.get(stem, "")
+
+
+def _aps_section_url(page_url: str, doi: str) -> str:
+    """Origin + journal + the supplemental section path, from a landed URL."""
+    parts = urlparse(page_url)
+    if "aps.org" in parts.netloc:
+        segments = [seg for seg in parts.path.split("/") if seg]
+        if len(segments) >= 2 and segments[0] not in ("abstract", "fulltext", "pdf"):
+            return f"{parts.scheme}://{parts.netloc}/{segments[0]}/supplemental/{doi}"
+    journal = aps_journal(doi)
+    return f"https://journals.aps.org/{journal}/supplemental/{doi}"
+
+
+async def fetch_aps_supplement(
+    doi: str, *, max_files: int = 8, max_bytes: int = 250 * 1024 * 1024
+) -> list[dict] | None:
+    """The APS paper's supplemental files, in one browser session.
+
+    Returns ``None`` when the publisher could not be asked at all, and an empty
+    list when it was asked and the paper has none (APS answers 404) — a
+    distinction the caller caches: "no supplement" is an answer, "could not
+    check" is not.
+
+    The bytes come back with the metadata rather than being re-fetched, because
+    the same Cloudflare clearance that made the list readable is what makes the
+    files downloadable; a second request from httpx gets a plain 403.
+    """
+    from camoufox import AsyncCamoufox
+
+    _clear_proxy_env()
+    await ensure_assets()
+    headful = _setup_display()
+    headless = settings.camoufox_headless
+    if headless is None:  # "auto"
+        headless = not headful
+
+    for route in _browser_routes():
+        result = None
+        async with _browser_lock:
+            try:
+                async with AsyncCamoufox(**_browser_config(headless, route)) as browser:
+                    page = await browser.new_page()
+                    try:
+                        result = await asyncio.wait_for(
+                            _aps_supplement_once(page, doi, max_files, max_bytes),
+                            timeout=settings.camoufox_budget,
+                        )
+                    finally:
+                        await page.close()
+            except Exception as exc:  # noqa: BLE001 — a miss, not an error
+                logger.info("APS supplement fetch failed for %s: %s: %s",
+                            doi, type(exc).__name__, str(exc)[:80])
+                continue
+        if result is not None:
+            logger.info("APS supplemental for %s: %d file(s)", doi, len(result))
+            return result
+    return None
+
+
+async def _aps_supplement_once(
+    page, doi: str, max_files: int, max_bytes: int
+) -> list[dict] | None:
+    """One session: land on the article, ask its section endpoint, take files."""
+    await _with_cf_bypass(page, doi=doi, goto_url=f"https://doi.org/{doi}")
+    section = _aps_section_url(page.url, doi)
+    origin = "{0.scheme}://{0.netloc}".format(urlparse(section))
+    try:
+        resp = await asyncio.wait_for(
+            page.request.get(section, headers={"Accept": "application/json"}, timeout=30000),
+            timeout=40,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.info("APS section %s failed: %s", section, type(exc).__name__)
+        return None
+    if resp.status == 404:
+        return []          # the paper has no supplemental material: a real answer
+    if resp.status != 200:
+        logger.info("APS section %s -> HTTP %d", section, resp.status)
+        return None
+    try:
+        body = json.loads(await resp.body())
+    except Exception:  # noqa: BLE001
+        return None
+
+    files: list[dict] = []
+    total = 0
+    for component in (body.get("components") or [])[:max_files]:
+        link = (component or {}).get("link") or {}
+        href = str(link.get("url") or "")
+        if not href:
+            continue
+        url = href if href.startswith("http") else origin + href
+        try:
+            got = await asyncio.wait_for(page.request.get(url, timeout=60000), timeout=70)
+            blob = await got.body()
+        except Exception as exc:  # noqa: BLE001
+            logger.info("APS supplemental file %s failed: %s", url, type(exc).__name__)
+            continue
+        if got.status != 200 or not blob:
+            logger.info("APS supplemental file %s -> HTTP %d", url, got.status)
+            continue
+        total += len(blob)
+        if max_bytes and total > max_bytes:
+            logger.info("APS supplemental for %s stopped at the size cap", doi)
+            break
+        files.append({
+            "url": url,
+            "label": str(link.get("label") or url.rsplit("/", 1)[-1]),
+            "data": blob,
+        })
+    return files
 
 
 class CamoufoxResolver:

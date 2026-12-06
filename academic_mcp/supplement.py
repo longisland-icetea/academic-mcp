@@ -122,6 +122,11 @@ _CT_SUFFIX = {
 # the paper has none, and a real browser would find the same nothing.
 _REFUSED = ("denied", "403", "401", "429", "challenge")
 
+# Links found by a browser session belong to publishers that refuse plain
+# clients, so their FILES refuse us too: those get one browser fetch instead of
+# a second httpx attempt that is certain to 403.
+_BROWSER_SOURCES = {"landing-page-browser", "browser-direct", "aps-supplemental"}
+
 
 @dataclass
 class SuppLink:
@@ -482,7 +487,16 @@ async def _get_html(url: str) -> tuple[str | None, str]:
     return html, ""
 
 
-async def _browser_html(url: str) -> tuple[str | bytes | None, str]:
+@dataclass
+class _BrowserPage:
+    """What one browser session returned: HTML variants and/or a file body."""
+
+    docs: list[str] = field(default_factory=list)
+    body: bytes = b""
+    base: str = ""
+
+
+async def _browser_html(url: str) -> tuple[_BrowserPage | None, str]:
     """Render the page in the real browser, for Cloudflare-fronted publishers.
 
     APS, Wiley, Science and ScienceDirect answer a plain GET with 403; the same
@@ -504,13 +518,70 @@ async def _browser_html(url: str) -> tuple[str | bytes | None, str]:
         return None, f"{type(exc).__name__}: {exc}"[:200]
     if page is None:
         return None, "browser returned no content"
+    # `page.url` is where doi.org actually landed (science.org, wiley.com, …):
+    # relative links in the page resolve against THAT, not against doi.org.
+    result = _BrowserPage(base=page.url or url)
     if page.body[:4] == b"%PDF":
-        return page.body, ""  # type: ignore[return-value]
-    if not page.html:
-        return None, "browser returned no HTML"
-    if _looks_like_challenge(page.html):
-        return None, "browser still behind a challenge"
-    return page.html, ""
+        result.body = page.body
+        return result, ""
+    docs = [doc for doc in (page.htmls or [page.html]) if doc]
+    result.docs = [doc for doc in docs if not _looks_like_challenge(doc)]
+    if not result.docs:
+        return None, "browser returned no usable HTML"
+    return result, ""
+
+
+def _publisher(doi: str) -> str | None:
+    """The resolver's own publisher name for a DOI (None when unknown)."""
+    try:
+        from .resolvers.camoufox import detect_publisher
+
+        return detect_publisher(doi)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _aps_links(doi: str) -> list[SuppLink] | None:
+    """APS supplemental files — the JSON section endpoint, via the browser.
+
+    Returns ``None`` when APS could not be asked, and ``[]`` when it answered
+    "this paper has no supplemental material".  The distinction matters because
+    only the second one may be cached as a final answer.
+
+    This is not an HTML scrape: APS renders an empty
+    ``<div id="supplemental-content" data-loaded="no">`` and its own JS fills it
+    from ``/<journal>/supplemental/<doi>`` — an endpoint that answers the file
+    list only to ``Accept: application/json`` (with the default Accept it serves
+    the degraded article page).  The files themselves need the same Cloudflare
+    clearance, so they are fetched in the same session and carried back as bytes.
+    """
+    if not (settings.supp_browser and settings.camoufox_enabled):
+        return None
+    if importlib.util.find_spec("camoufox") is None:
+        return None
+    try:
+        from .resolvers import camoufox
+
+        files = await camoufox.fetch_aps_supplement(
+            doi,
+            max_files=settings.supp_max_files,
+            max_bytes=settings.supp_total_bytes,
+        )
+    except Exception as exc:  # noqa: BLE001 — a browser failure is not a paper failure
+        logger.info("APS supplemental lookup failed for %s: %s", doi, exc)
+        return None
+    if files is None:
+        return None
+    return [
+        SuppLink(
+            url=item["url"],
+            label=item["label"],
+            source="aps-supplemental",
+            score=9,
+            data=item["data"],
+        )
+        for item in files
+    ]
 
 
 def _article_urls(doi: str) -> list[str]:
@@ -539,6 +610,11 @@ class Discovery:
     sources: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     page_read: bool = False
+    # "We read the page and it lists nothing" versus "we never got the page".
+    # Only the first may be stored as a final answer: a browser render can come
+    # back as a 6 KB consent stub (measured on science.org), and caching THAT as
+    # "this paper has no supplement" would freeze a wrong answer forever.
+    confident: bool = False
 
 
 async def discover(doi: str) -> Discovery:
@@ -574,13 +650,33 @@ async def discover(doi: str) -> Discovery:
         else:
             found.notes.append(f"arxiv abs: {err}")
 
-    # 2. The publisher's article page.
+    # 2. APS answers questions about its supplement through a section endpoint
+    #    rather than through its HTML (see `_aps_links`), so it is asked first:
+    #    its article page is Cloudflare-blocked to plain HTTP anyway, and a
+    #    definitive 404 ("no supplement") saves the browser a second session.
+    publisher = _publisher(doi)
+    answered = False
+    if publisher == "aps":
+        aps = await _aps_links(doi)
+        if aps is not None:
+            answered = True
+            found.page_read = True
+            found.confident = True
+            found.article_url = found.article_url or f"https://doi.org/{doi}"
+            absorb(aps, "aps-supplemental", found.article_url)
+            if not aps:
+                found.notes.append(
+                    "APS answered: this paper has no supplemental material"
+                )
+
+    # 3. The publisher's article page.
     refused = False
     urls = _article_urls(doi)
-    for url in urls:
+    for url in ([] if answered else urls):
         html, err = await _get_html(url)
         if html:
             found.page_read = True
+            found.confident = len(html) > 20000
             found.article_url = found.article_url or url
             absorb(links_from_html(html, url), "landing-page", url)
             break
@@ -588,38 +684,42 @@ async def discover(doi: str) -> Discovery:
         if any(cue in err.lower() for cue in _REFUSED):
             refused = True
 
-    # 3. Browser fallback: only when the page refused us and we still have
+    # 4. Browser fallback: only when the page refused us and we still have
     #    nothing. A 200 page with no links means the paper has no supplement.
-    #    Worth one attempt, not more: this is what reaches Nature/Springer-style
-    #    pages behind a challenge, and the only thing that ever reaches APS —
-    #    whose "Supplemental Material" section is populated by JS and is empty
-    #    for a session without entitlement, which the note below records.
-    if not found.links and refused and settings.supp_enabled:
-        target = urls[0] if urls else f"https://doi.org/{doi}"
-        content, err = await _browser_html(target)
-        if isinstance(content, bytes):
+    #    Worth one attempt: this is what reaches a page behind a challenge whose
+    #    links are server-rendered but not served to a plain client.
+    if not found.links and refused and settings.supp_enabled and not answered:
+        # `doi.org` rather than the publisher table's article URL: the table
+        # exists to reach a PDF, and for Science it names the *reader* view
+        # (`/doi/reader/…`), which renders without the supplementary section.
+        # The DOI's own landing page is the article page for every publisher.
+        target = f"https://doi.org/{doi}"
+        page, err = await _browser_html(target)
+        if page is not None and page.body:
             found.page_read = True
-            found.article_url = found.article_url or target
+            found.article_url = found.article_url or page.base
             found.links.append(
                 SuppLink(
-                    url=target,
+                    url=page.base or target,
                     label="Supplementary Material",
                     source="browser-direct",
                     score=9,
-                    data=content,
+                    data=page.body,
                 )
             )
             found.sources.append("browser-direct")
-        elif content:
+        elif page is not None and page.docs:
             found.page_read = True
-            found.article_url = found.article_url or target
+            found.confident = found.confident or max(len(doc) for doc in page.docs) > 20000
+            found.article_url = found.article_url or page.base
             before = len(found.links)
-            absorb(links_from_html(content, target), "landing-page-browser", target)
+            # Both variants: the rendered DOM and the HTML the server sent.
+            for doc in page.docs:
+                absorb(links_from_html(doc, page.base), "landing-page-browser", page.base)
             if len(found.links) == before:
                 found.notes.append(
-                    "rendered the article page in the browser: it lists no "
-                    "supplementary links (publishers such as APS fill that "
-                    "section by JS and leave it empty without entitlement)"
+                    "rendered the article page in the browser: neither the DOM "
+                    "nor the server HTML lists supplementary links"
                 )
         else:
             found.notes.append(f"browser: {err}")
@@ -641,9 +741,43 @@ async def discover(doi: str) -> Discovery:
 # ══════════════════════════════════════════════════════════════════════
 
 
+def _claimed_type_ok(data: bytes, url: str) -> bool:
+    """Is this body the file the URL promised?
+
+    A Cloudflare challenge arrives as a 200 with ~600 KB of JavaScript, which is
+    neither HTML nor a PDF — it was stored as a Science supplement and sent to
+    MinerU, which answered "parsing failed". The URL's extension is the only
+    claim that can be tested cheaply, and testing it is what turns the silent
+    wrong answer into a miss the caller can retry.
+    """
+    suffix = _url_suffix(url)
+    if suffix == ".pdf":
+        return data[:4] == b"%PDF"
+    if suffix in (".zip", ".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt"):
+        return data[:2] == b"PK"
+    return not _is_html_document(data)
+
+
 def _is_html_document(data: bytes) -> bool:
     head = data[:400].lstrip().lower()
     return head.startswith((b"<!doctype", b"<html", b"<?xml")) or b"<html" in head
+
+
+async def _browser_files(urls: list[str], referer: str) -> dict[str, bytes]:
+    """Fetch documents in one browser session (Cloudflare + entitlement)."""
+    if not urls or not (settings.supp_browser and settings.camoufox_enabled):
+        return {}
+    if importlib.util.find_spec("camoufox") is None:
+        return {}
+    try:
+        from .resolvers import camoufox
+
+        return await camoufox.fetch_files(
+            urls, referer=referer, max_bytes=settings.supp_total_bytes
+        )
+    except Exception as exc:  # noqa: BLE001 — a browser failure is not a paper failure
+        logger.info("browser file fetch failed for %d url(s): %s", len(urls), exc)
+        return {}
 
 
 async def _download(link: SuppLink, referer: str) -> tuple[bytes | None, str, str]:
@@ -659,6 +793,9 @@ async def _download(link: SuppLink, referer: str) -> tuple[bytes | None, str, st
     data = result.content
     if len(data) < 200:
         return None, "", f"too small ({len(data)} bytes)"
+    if not _claimed_type_ok(data, link.url):
+        # Most often a Cloudflare interstitial that answered 200.
+        return None, "", "served a challenge page instead of the file"
     ctype = (result.content_type or "").lower()
     if data[:4] != b"%PDF" and _is_html_document(data):
         # A login wall or a consent interstitial, not a file.  The content type
@@ -1018,7 +1155,7 @@ async def ensure(
     if not found.links:
         # "Nothing there" and "could not look" are different answers, and only
         # the first is worth remembering.
-        result.status = "none" if found.page_read else "unreachable"
+        result.status = "none" if (found.page_read and found.confident) else "unreachable"
         if result.status == "none":
             _save(result)
         result.seconds = time.monotonic() - started
@@ -1026,14 +1163,28 @@ async def ensure(
         return result
 
     # 3. Download each link, bounded by count, per-file size, total size, time.
-    total = 0
-    for index, link in enumerate(found.links, start=1):
+    referer = found.article_url or f"https://doi.org/{doi}"
+    fetched: list[list] = []  # [link, data, ctype, error]
+    for link in found.links:
         if time.monotonic() > deadline:
             result.notes.append("budget exhausted before every file was downloaded")
             break
-        data, ctype, error = await _download(
-            link, found.article_url or f"https://doi.org/{doi}"
-        )
+        data, ctype, error = await _download(link, referer)
+        fetched.append([link, data, ctype, error])
+
+    # 3b. One browser pass for what only a browser can fetch. A link found in a
+    #     browser session came from a publisher that refuses plain clients, and
+    #     those refuse the FILE too — so retrying over httpx would just 403.
+    stuck = [item for item in fetched if item[1] is None and item[0].source in _BROWSER_SOURCES]
+    if stuck:
+        blobs = await _browser_files([item[0].url for item in stuck], referer)
+        for item in stuck:
+            blob = blobs.get(item[0].url)
+            if blob:
+                item[1], item[2], item[3] = blob, "application/octet-stream", ""
+
+    total = 0
+    for index, (link, data, ctype, error) in enumerate(fetched, start=1):
         if data is None:
             result.files.append(
                 SuppFile(name=link.label, url=link.url, source=link.source, error=error)
@@ -1058,6 +1209,12 @@ async def ensure(
             )
             break
 
+        if not _claimed_type_ok(data, link.url):
+            result.files.append(
+                SuppFile(name=link.label, url=link.url, source=link.source,
+                         size=len(data), error="challenge page instead of the file")
+            )
+            continue
         suffix = _suffix_for(link.url, ctype, data)
         path = directory / _filename(index, link.label, link.url, suffix)
         try:

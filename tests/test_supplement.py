@@ -205,6 +205,22 @@ def test_html_detection_does_not_trust_the_content_type():
     assert supp._is_html_document(b"<!DOCTYPE html><html><body>login</body></html>") is True
 
 
+def test_a_challenge_page_is_not_accepted_as_the_file_it_claims():
+    """A Cloudflare interstitial is ~600 KB of JS served with a 200.
+
+    Measured on science.org: it was stored as a Science supplement and sent to
+    MinerU, which answered "parsing failed" — a silent wrong answer instead of a
+    retryable miss.
+    """
+    challenge = b"window._cf_chl_opt={cvId: '3', cType: 'managed'};" + b"x" * 600_000
+    assert supp._claimed_type_ok(challenge, "https://x/suppl_file/paper_sm.pdf") is False
+    assert supp._claimed_type_ok(b"%PDF-1.7 ...", "https://x/paper_sm.pdf") is True
+    # A URL that does not claim a document type is judged on "not HTML" alone.
+    assert supp._claimed_type_ok(b"( + q * x)", "https://x/anc/data") is True
+    assert supp._claimed_type_ok(b"<!DOCTYPE html><html></html>", "https://x/anc/data") is False
+    assert supp._claimed_type_ok(b"PK\x03\x04", "https://x/data.zip") is True
+
+
 def test_suffix_comes_from_the_bytes_when_the_url_has_none():
     data = b"(   + q * (   + 1 )   ...\n"
     assert supp._suffix_for("https://arxiv.org/src/1.2/anc/deltaQ", "text/html", data) == ".txt"
