@@ -47,9 +47,12 @@
 
 逐篇核对 nature.com 页面的实际文件清单（`static-content.springer.com/esm/…`）：
 
-- 12 篇只有 `Source Data*.xlsx`（每篇 3–14 个），**没有任何 Supplementary Information PDF**；
-- 4 篇是 `Peer Review File`（1 个 PDF）+ `Source Data*.xlsx`；
-- 3 篇连 ESM 文件都没有（只有内嵌的 Extended Data 图）。
+- 5 篇只有 `Source Data*.xlsx`（每篇 12–14 个），页面连 "Supplementary information" 一节都没有；
+- 9 篇有这一节，但唯一内容是 `Peer Review File`（审稿意见 PDF，8 篇另带 Source Data）；
+- 3 篇连 ESM 文件都没有（只有内嵌的 Extended Data 图）；
+- 1 篇（nature26154）只有 4 个 PowerPoint 图件导出。
+
+**没有一篇有 Supplementary Information PDF。** 逐条链接见 `SUPP-NATURE-EVIDENCE.md`。
 
 例：`10.1038/s41586-023-06289-w`（Cai 2023）页面章节表里根本没有 "Supplementary information" 一节，13 个 ESM 全是 xlsx。
 
