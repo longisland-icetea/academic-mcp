@@ -191,7 +191,7 @@ the publisher hosts under a name of its own choosing. Measured here:
 | Springer Nature | Supplementary information | `static-content.springer.com/esm/…` |
 | APS | Supplemental Material | `journals.aps.org/<j>/supplemental/…` |
 | Science | Supplementary Materials | `science.org/doi/suppl/…` |
-| Elsevier | Document S1 | `ars.els-cdn.com/…-mmc1.pdf` |
+| Elsevier | Document S1 / MMC 1 | `ars.els-cdn.com/content/image/1-s2.0-<PII>-mmc1.pdf` |
 | Wiley | Supporting Information | `…/action/downloadSupplement?…&file=…pdf` |
 | arXiv | Ancillary files | `arxiv.org/src/<id>/anc/…` |
 | PMC / BMC / PLOS | Additional file | `…/bin/…` |
@@ -219,8 +219,19 @@ Discovery routes, in order:
    parsed: they are different documents, and which one carries the supplement
    table varies by publisher (Wiley's is only in the server HTML).
 
-Two publisher-specific paths are worth knowing about because they defeat the
+Three publisher-specific paths are worth knowing about because they defeat the
 naive approach:
+
+* **Elsevier** is the one that needs no browser at all. The Article Retrieval
+  API — the same `ELSEVIER_API_KEY` that fetches the PDF — returns the full text
+  XML, whose appendix carries `<ce:e-component>` blocks naming each file, and
+  whose attachment metadata block names the actual file:
+  `1-s2.0-<PII>-mmc1.pdf`. That last segment is exactly what
+  `https://ars.els-cdn.com/content/image/` serves, to a plain client. One API
+  request and two CDN downloads replace a browser session, and the caption
+  ("MMC 1: This file contains detailed data about DFT…") becomes the file's
+  name. Measured: 15.5 MB of supplementary PDFs converted in 67 s. An XML that
+  names no `mmc` file is a real answer and is cached as one.
 
 * **APS** renders `<div id="supplemental-content" data-loaded="no">` and fills
   it from `/prb/supplemental/<doi>`. That endpoint answers the file list only
@@ -250,10 +261,7 @@ to the article, and a paywalled or missing SI never turns a downloaded paper
 into a failed one. `status: none` means the page was read and lists none — an
 answer, not a failure. `status: unreachable` means we never got the page (a
 Cloudflare stub, a consent wall), which is deliberately **not** cached: the
-next read tries again. ScienceDirect currently ends there — its article page
-answers 403 and strips the supplementary block for a session without
-entitlement, so an Elsevier SI needs the PDF's own text as the lead and is not
-covered yet.
+next read tries again.
 
 ## Resolver order
 

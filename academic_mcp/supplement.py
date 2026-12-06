@@ -36,6 +36,7 @@ import json
 import logging
 import re
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -104,6 +105,13 @@ _CONVERTIBLE_KINDS = {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx"}
 # the file itself is the problem. Bounded so one corrupt SI does not cost a
 # MinerU round trip every time the paper is read.
 CONVERT_ATTEMPTS = 3
+# Failures that say nothing about the file: a lapsed token, an exhausted quota,
+# a busy service. Counting those against the retry budget would let one bad
+# afternoon permanently mark a perfectly good supplement as unconvertible —
+# measured 2026-12-06, when a revoked MinerU token burned the budget of two
+# Elsevier files in one call.
+_TRANSIENT_CONVERT = ("token", "authenticat", "quota", "renew", "busy",
+                      "rate limit", "429", "502", "503", "timed out", "timeout")
 
 _CT_SUFFIX = {
     "application/pdf": ".pdf",
@@ -531,6 +539,122 @@ async def _browser_html(url: str) -> tuple[_BrowserPage | None, str]:
     return result, ""
 
 
+_MMC = re.compile(r"-mmc\d+\.[A-Za-z0-9]+$", re.I)
+_ELSEVIER_CDN = "https://ars.els-cdn.com/content/image/{eid}"
+
+
+def _local(tag: str) -> str:
+    """Element tag without its namespace (`{ns}attachment` → `attachment`)."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _child_text(element, name: str) -> str:
+    for child in element:
+        if _local(child.tag) == name:
+            return " ".join((child.text or "").split())
+    return ""
+
+
+def elsevier_links_from_xml(xml: str) -> list[SuppLink] | None:
+    """Supplementary files named in an Elsevier Article Retrieval response.
+
+    The API returns the article twice (compact and extended views of the
+    appendix), each listing the same ``<ce:e-component>`` blocks, and the
+    attachment metadata block names the actual files: ``attachment-eid`` is
+    ``1-s2.0-<PII>-mmc1.pdf``, which is exactly the last path segment of
+    ``https://ars.els-cdn.com/content/image/…``. Nothing has to be guessed and
+    nothing has to be rendered — this is the route the ScienceDirect page itself
+    uses, minus Cloudflare.
+
+    Captions are joined in by the component's ``locator`` (``mmc1``), because
+    "MMC 1: this file contains detailed data about DFT…" is a far better name
+    for a reader than ``mmc1.pdf``.
+
+    Returns ``[]`` when the response parsed and names no supplementary file (a
+    real answer), and ``None`` when the response could not be used at all.
+    """
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return None
+
+    captions: dict[str, str] = {}
+    for element in root.iter():
+        if _local(element.tag) != "e-component":
+            continue
+        locator = ""
+        for child in element.iter():
+            if _local(child.tag) == "link":
+                locator = (
+                    child.get("{http://www.w3.org/1999/xlink}locator")
+                    or child.get("locator")
+                    or ""
+                )
+                break
+        if not locator:
+            continue
+        label = _child_text(element, "label")
+        caption = ""
+        for child in element.iter():
+            if _local(child.tag) == "simple-para":
+                caption = " ".join((child.text or "").split())
+                break
+        if not (label or caption):
+            # Some components carry only a short alt-text ("Image, application 1").
+            for child in element.iter():
+                if _local(child.tag) == "alt-text":
+                    caption = " ".join((child.text or "").split())
+                    break
+        if label or caption:
+            captions[locator] = f"{label}: {caption}" if label and caption else (label or caption)
+
+    found: list[SuppLink] = []
+    seen: set[str] = set()
+    for element in root.iter():
+        if _local(element.tag) != "attachment":
+            continue
+        eid = _child_text(element, "attachment-eid")
+        if not _MMC.search(eid) or eid in seen:
+            continue
+        seen.add(eid)
+        basename = _child_text(element, "file-basename") or eid.rsplit("-mmc", 1)[-1].split(".")[0]
+        name = captions.get(basename) or basename or eid
+        found.append(
+            SuppLink(
+                url=_ELSEVIER_CDN.format(eid=eid),
+                label=name[:160],
+                source="elsevier-api",
+                score=10,
+            )
+        )
+    return found
+
+
+async def _elsevier_links(doi: str) -> list[SuppLink] | None:
+    """Ask the Elsevier API for the paper's supplementary files.
+
+    One request, no browser: the same key that fetches the PDF returns the full
+    text XML, and that XML carries the appendix as ``<ce:e-component>`` plus the
+    attachment list that names each file. `ars.els-cdn.com` serves them to a
+    plain client, which is the one thing ScienceDirect proper never does.
+    """
+    if not settings.elsevier_api_key or not doi.startswith("10.1016/"):
+        return None
+    url = f"https://api.elsevier.com/content/article/doi/{doi}"
+    result = await httpclient.fetch(
+        url,
+        headers={"X-ELS-APIKey": settings.elsevier_api_key, "Accept": "text/xml"},
+        attempts=1,
+        timeout=min(settings.http_timeout, 60.0),
+    )
+    if not result.ok:
+        # 401/403 = the key has no entitlement for this article; that is not an
+        # answer about the paper's supplement, so the caller must keep looking.
+        logger.info("Elsevier API for %s: %s", doi, result.error or result.status)
+        return None
+    return elsevier_links_from_xml(result.content.decode("utf-8", errors="replace"))
+
+
 def _publisher(doi: str) -> str | None:
     """The resolver's own publisher name for a DOI (None when unknown)."""
     try:
@@ -656,6 +780,21 @@ async def discover(doi: str) -> Discovery:
     #    definitive 404 ("no supplement") saves the browser a second session.
     publisher = _publisher(doi)
     answered = False
+    if publisher == "elsevier":
+        # The Article Retrieval API is the only route that reaches a
+        # ScienceDirect supplement without a browser: one request returns the
+        # appendix and the filenames, and the CDN serves them to a plain client.
+        els = await _elsevier_links(doi)
+        if els is not None:
+            answered = True
+            found.page_read = True
+            found.confident = True
+            found.article_url = found.article_url or f"https://doi.org/{doi}"
+            absorb(els, "elsevier-api", found.article_url)
+            if not els:
+                found.notes.append(
+                    "Elsevier API answered: this paper names no supplementary files"
+                )
     if publisher == "aps":
         aps = await _aps_links(doi)
         if aps is not None:
@@ -835,7 +974,11 @@ def _suffix_for(url: str, content_type: str, data: bytes) -> str:
 
 
 def _filename(index: int, label: str, url: str, suffix: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_")[:60]
+    # A caption can be a whole paragraph ("MMC 1: this file contains detailed
+    # data about DFT…"). The part before the colon names the file; the rest is
+    # the description, and it stays in the index and the combined Markdown.
+    short = label.split(":")[0] if ":" in label else label
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", short).strip("_")[:40]
     if not slug:
         slug = Path(urlparse(url).path).stem or "supplement"
         slug = re.sub(r"[^A-Za-z0-9]+", "_", slug).strip("_")[:60] or "supplement"
@@ -1072,7 +1215,6 @@ async def _run_conversions(directory: Path, result: SuppResult, deadline: float)
             continue
         if time.monotonic() > deadline:
             break
-        item.convert_attempts += 1
         md_path, chars, error = await _convert(Path(item.path), directory, deadline)
         if md_path:
             item.md_path, item.chars, item.converted = md_path, chars, True
@@ -1080,6 +1222,8 @@ async def _run_conversions(directory: Path, result: SuppResult, deadline: float)
             logger.info("supplement converted: %s (%d chars)", Path(item.path).name, chars)
         else:
             item.convert_error = error
+            if not any(cue in error.lower() for cue in _TRANSIENT_CONVERT):
+                item.convert_attempts += 1
             logger.warning("supplement conversion failed for %s: %s", item.path, error)
 
 

@@ -180,6 +180,82 @@ def test_deduplication_keeps_the_strongest_evidence():
     assert len(links) == 1
 
 
+# ── Elsevier's Article Retrieval XML ──────────────────────────────────────
+
+ELSEVIER_XML = """<?xml version="1.0"?>
+<full-text-retrieval-response xmlns="http://www.elsevier.com/xml/svapi/article/dtd">
+  <xocs:meta xmlns:xocs="http://www.elsevier.com/xml/xocs/dtd">
+    <xocs:attachment-metadata-doc>
+      <xocs:attachments>
+        <xocs:attachment>
+          <xocs:attachment-eid>1-s2.0-S0010465522003551-main.pdf</xocs:attachment-eid>
+          <xocs:file-basename>main</xocs:file-basename>
+          <xocs:attachment-type>WEB-PDF</xocs:attachment-type>
+        </xocs:attachment>
+        <xocs:attachment>
+          <xocs:attachment-eid>1-s2.0-S0010465522003551-gr1.jpg</xocs:attachment-eid>
+          <xocs:file-basename>gr1</xocs:file-basename>
+          <xocs:attachment-type>IMAGE-HIGH-RES</xocs:attachment-type>
+        </xocs:attachment>
+        <xocs:attachment>
+          <xocs:attachment-eid>1-s2.0-S0010465522003551-mmc1.pdf</xocs:attachment-eid>
+          <xocs:file-basename>mmc1</xocs:file-basename>
+          <xocs:filesize>14543541</xocs:filesize>
+          <xocs:attachment-type>APPLICATION</xocs:attachment-type>
+        </xocs:attachment>
+        <xocs:attachment>
+          <xocs:attachment-eid>1-s2.0-S0010465522003551-mmc2.zip</xocs:attachment-eid>
+          <xocs:file-basename>mmc2</xocs:file-basename>
+          <xocs:attachment-type>APPLICATION</xocs:attachment-type>
+        </xocs:attachment>
+      </xocs:attachments>
+    </xocs:attachment-metadata-doc>
+  </xocs:meta>
+  <originalText>
+    <ce:section xmlns:ce="http://www.elsevier.com/xml/common/dtd">
+      <ce:e-component>
+        <ce:label>MMC 1</ce:label>
+        <ce:caption><ce:simple-para>Detailed DFT and tight-binding data.</ce:simple-para></ce:caption>
+        <ce:link locator="mmc1" xlink:href="pii:S0010465522003551/mmc1" xmlns:xlink="http://www.w3.org/1999/xlink"/>
+      </ce:e-component>
+      <ce:e-component>
+        <ce:label>MMC 1</ce:label>
+        <ce:caption><ce:simple-para>Detailed DFT and tight-binding data.</ce:simple-para></ce:caption>
+        <ce:link locator="mmc1" xlink:href="pii:S0010465522003551/mmc1" xmlns:xlink="http://www.w3.org/1999/xlink"/>
+      </ce:e-component>
+    </ce:section>
+  </originalText>
+</full-text-retrieval-response>
+"""
+
+
+def test_elsevier_xml_names_only_the_supplementary_files():
+    links = supp.elsevier_links_from_xml(ELSEVIER_XML)
+    assert links is not None
+    urls = [link.url for link in links]
+    # main.pdf and the figure are attachments too, but they are the article.
+    assert urls == [
+        "https://ars.els-cdn.com/content/image/1-s2.0-S0010465522003551-mmc1.pdf",
+        "https://ars.els-cdn.com/content/image/1-s2.0-S0010465522003551-mmc2.zip",
+    ]
+
+
+def test_elsevier_xml_joins_the_caption_by_locator():
+    links = supp.elsevier_links_from_xml(ELSEVIER_XML)
+    assert links[0].label == "MMC 1: Detailed DFT and tight-binding data."
+    # No caption for mmc2: the basename is the honest fallback.
+    assert links[1].label == "mmc2"
+
+
+def test_elsevier_xml_without_supplementary_files_is_an_empty_answer():
+    plain = ELSEVIER_XML.replace("-mmc1.pdf", "-main.pdf").replace("-mmc2.zip", "-gr2.jpg")
+    assert supp.elsevier_links_from_xml(plain) == []
+
+
+def test_elsevier_xml_that_does_not_parse_is_not_an_answer():
+    assert supp.elsevier_links_from_xml("<html>not xml") is None
+
+
 # ── links_from_arxiv ──────────────────────────────────────────────────────
 
 
